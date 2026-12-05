@@ -112,6 +112,23 @@ export class WorkspaceStore {
     })
   }
 
+  /**
+   * Archive or restore one task id for a workspace. Display-only: the threads
+   * and their messages are untouched, only the task map stops rendering it.
+   */
+  async setTaskHidden(workspaceId, taskId, hidden) {
+    const id = requiredText(taskId, MAX_TITLE_LENGTH, 'taskId')
+    return this.mutate(() => {
+      const workspace = this.workspace(workspaceId)
+      const ids = new Set(Array.isArray(workspace.hiddenTaskIds) ? workspace.hiddenTaskIds : [])
+      if (hidden === true) ids.add(id)
+      else ids.delete(id)
+      workspace.hiddenTaskIds = [...ids].sort()
+      workspace.updatedAt = new Date().toISOString()
+      return { workspaceId: workspace.id, hiddenTaskIds: workspace.hiddenTaskIds }
+    })
+  }
+
   async createThread(workspaceId, input) {
     return this.mutate(() => {
       const workspace = this.workspace(workspaceId)
@@ -787,6 +804,8 @@ function normalizeState(value) {
     migrated = value.version < 3 || !Array.isArray(value.hiddenSessionIds)
     const workspaces = value.workspaces.map(workspace => ({
       ...workspace,
+      // Archived task ids live beside the threads: display-only, never a delete.
+      hiddenTaskIds: Array.isArray(workspace.hiddenTaskIds) ? workspace.hiddenTaskIds.filter(item => typeof item === 'string') : [],
       threads: Array.isArray(workspace.threads) ? workspace.threads.map(thread => {
         if (Array.isArray(thread.messages)) {
           const messages = thread.messages.filter(message => !(message.kind === 'user' && isInjectedUserSource(message.source ?? { kind: message.sourceKind })))
@@ -1257,6 +1276,12 @@ export function apply(ctx, config) {
         if (req.method === 'POST') return sendJson(res, 201, { workspace: await store.create((await readJson(req)).title) })
       }
       if (path === '/synapse/api/threads/query' && req.method === 'POST') return sendJson(res, 200, { threads: await store.threadsForSessions((await readJson(req, MAX_BULK_BODY_BYTES))?.sessionIds) })
+      const hideTask = /^\/synapse\/api\/workspaces\/([0-9a-f-]+)\/tasks\/hide$/i.exec(path)
+      if (hideTask !== null && req.method === 'POST') {
+        const body = await readJson(req)
+        const result = await store.setTaskHidden(hideTask[1], body?.taskId, body?.hidden !== false)
+        return sendJson(res, 200, { workspace: { id: result.workspaceId, hiddenTaskIds: result.hiddenTaskIds } })
+      }
       const workspace = /^\/synapse\/api\/workspaces\/([0-9a-f-]+)$/i.exec(path)
       if (workspace !== null) {
         if (req.method === 'GET') return sendJson(res, 200, { workspace: await store.get(workspace[1]) })

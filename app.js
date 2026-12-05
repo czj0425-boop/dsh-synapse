@@ -107,7 +107,7 @@ const OVERVIEW_ZOOM = .55
 const DETAIL_PAGE_MESSAGES = 40
 const state = {
   summaries: [], workspace: null, activeId: null, selectedCardId: null, mode: 'canvas', zoom: 1, currentDsh: null, sidebarCollapsed: false, hostToggleVisible: true,
-  focusedThreadId: null, canvasFocusRevision: 0,
+  focusedThreadId: null, canvasFocusRevision: 0, mapMode: 'task', showArchivedTasks: false,
   dshWorkspaces: [], selectedDshWorkspaceId: null,
   historyBySession: new Map(), historyRequests: new Map(), pendingReplies: new Map(), pendingRpc: new Map(), liveReplies: new Map(),
   // Message bodies are not part of the workspace payload; they are fetched per
@@ -622,6 +622,24 @@ async function archiveThread(thread) {
     state.activeId = null
   }
   await refreshSummaries()
+}
+
+async function setTaskArchived(taskId, hidden) {
+  const workspaceId = state.workspace?.id
+  if (typeof workspaceId !== 'string') return
+  try {
+    const body = await api('/synapse/api/workspaces/' + workspaceId + '/tasks/hide', { method: 'POST', body: JSON.stringify({ taskId, hidden }) })
+    const workspace = body?.workspace
+    if (workspace !== undefined && state.workspace !== null && workspace.id === state.workspace.id) {
+      state.workspace.hiddenTaskIds = Array.isArray(workspace.hiddenTaskIds) ? workspace.hiddenTaskIds : []
+    }
+    state.selectedCardId = null
+    state.inspectorCardId = null
+    invalidateCanvasGraph()
+    render()
+  } catch (error) {
+    setError(error)
+  }
 }
 
 function focusDraftInput() {
@@ -1520,6 +1538,75 @@ function applyThreadTaskGroups(cardsByThread, { guess = TOPIC_GUESS_FALLBACK } =
   return results
 }
 
+function isCaptainThread(thread) {
+  // Every captain session (including rotated ones such as
+  // "队长 · 续 20261204-0205 [已轮换 20261205-1924]") starts with this prefix,
+  // while other dispatch-mode sessions (e.g. 帮洵更换头像) do not.
+  return String(thread?.title ?? '').startsWith('队长')
+}
+
+/**
+ * Task map: only tasks, never the main line. Reports for one task id are merged
+ * across every captain session in this workspace, so the same task keeps one
+ * card when the session is rotated. The existing conversation map is untouched.
+ */
+function taskMapCards(threads) {
+  const hidden = new Set(Array.isArray(state.workspace?.hiddenTaskIds) ? state.workspace.hiddenTaskIds : [])
+  const groups = new Map()
+  for (const thread of threads) {
+    if (!isCaptainThread(thread)) continue
+    for (const card of conversationCards([thread])) {
+      if (card.kind === 'task' || card.taskId === undefined) continue
+      if (!groups.has(card.taskId)) groups.set(card.taskId, { id: card.taskId, members: [], threads: [] })
+      const group = groups.get(card.taskId)
+      group.members.push(card)
+      if (!group.threads.some(entry => entry.id === thread.id)) group.threads.push({ id: thread.id, title: threadListTitle(thread) })
+    }
+  }
+  const cards = []
+  let lane = 0
+  for (const group of groups.values()) {
+    const archived = hidden.has(group.id)
+    if (archived && state.showArchivedTasks !== true) continue
+    const members = group.members.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))
+    const first = members[0]
+    const last = members.at(-1)
+    const task = {
+      id: 'taskmap:task:' + group.id,
+      kind: 'task',
+      taskId: group.id,
+      taskTitle: group.id.startsWith('task-') ? group.id : '任务 ' + group.id,
+      dshThreadId: first.dshThreadId,
+      parentId: null,
+      positionKey: 'taskmap:task:' + group.id,
+      turnCount: members.length,
+      blockCount: members.reduce((sum, member) => sum + (member.blockCount ?? 1), 0),
+      lastAt: last.at,
+      status: last.error ? 'stuck' : 'done',
+      archived,
+      sourceCount: group.threads.length,
+      sources: group.threads.map(entry => entry.title),
+      naturalPosition: { x: 86 + lane * (CARD_WIDTH + CARD_GAP_X_V), y: 82 },
+      position: { x: 86 + lane * (CARD_WIDTH + CARD_GAP_X_V), y: 82 },
+      positionLocked: false,
+    }
+    restoreCardPosition(task)
+    cards.push(task)
+    members.forEach((member, index) => {
+      member.id = 'taskmap:' + member.id
+      member.positionKey = 'taskmap:' + member.positionKey
+      member.parentId = index === 0 ? task.id : members[index - 1].id
+      member.sourceLabel = ((group.threads.find(entry => entry.id === member.dshThreadId) ?? {}).title ?? '').slice(0, 24)
+      member.naturalPosition = { x: task.position.x + TASK_INDENT_X, y: task.position.y + TASK_CARD_HEIGHT + CARD_GAP_Y + index * (CARD_HEIGHT + CARD_GAP_Y) }
+      member.position = { ...member.naturalPosition }
+      restoreCardPosition(member)
+      cards.push(member)
+    })
+    lane++
+  }
+  return cards
+}
+
 function conversationThreadScope(threads, rootId) {
   if (rootId === null || rootId === undefined) return null
   const children = new Map()
@@ -1675,15 +1762,17 @@ function taskCard(card) {
   const statusLabel = status === 'active' ? '进行中' : status === 'stuck' ? '卡住' : '已完成'
   const lastAt = Date.parse(card.lastAt)
   const time = Number.isFinite(lastAt) ? new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-  return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" data-position-key="${escapeHtml(card.positionKey)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
+  return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}${card.archived ? ' task-card-archived' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" data-position-key="${escapeHtml(card.positionKey)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
     <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务轮次' : '折叠任务轮次'}">
       <span class="task-card-stripe" aria-hidden="true"></span>
       <span class="task-status task-status-${status}" aria-hidden="true" title="${statusLabel}"></span>
       <strong class="task-card-title">${escapeHtml(card.taskTitle)}</strong>
-      <span class="task-card-meta">${card.blockCount ?? card.turnCount ?? 0} 块${time === '' ? '' : ' · 最后 ' + time}</span>
+      <span class="task-card-meta" title="${escapeHtml((card.sources ?? []).join(' / '))}">${card.blockCount ?? card.turnCount ?? 0} 块${(card.sourceCount ?? 0) > 1 ? ' · ' + card.sourceCount + ' 个会话' : ''}${time === '' ? '' : ' · 最后 ' + time}</span>
       <svg class="task-card-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="${collapsed ? 'm6 4 4 4-4 4' : 'm4 6 4 4 4-4'}"/></svg>
     </button>
     <button class="node-handle" data-drag-card="${escapeHtml(card.id)}" aria-label="拖动 ${escapeHtml(card.taskTitle)}" title="拖动任务卡"></button>
+    ${card.archived === true ? `<button type="button" class="task-card-restore" data-action="restore-task" data-task-id="${escapeHtml(card.taskId)}" title="恢复这个任务">恢复</button>`
+    : state.mapMode !== 'task' ? '' : `<button type="button" class="task-card-archive" data-action="archive-task" data-task-id="${escapeHtml(card.taskId)}" aria-label="归档任务" title="归档这个任务（可在「已归档」里恢复）"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h11v7.5h-11zM2 2.5h12V5H2zM6.5 8h3"/></svg></button>`}
   </article>`
 }
 
@@ -1717,7 +1806,7 @@ function conversationCard(card, graph, overview = false) {
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>
     ${continueButton}${foldButton}${branchButton}
     <div class="thread-card-head" data-card-drag-title><span class="topic-dot"></span><button class="thread-title" data-action="select-card" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" title="单击阅读 · 拖动移动 · 双击查看完整会话：${escapeHtml(question)}">${escapeHtml(question)}</button></div>
-    <div class="thread-meta"><span>${source}</span><span>第 ${card.turnIndex + 1} 轮</span>${card.error === null ? '' : '<span class="card-error-status">失败</span>'}${card.processCount > 0 ? `<span class="card-process-count">工具 ${card.processCount}</span>` : ''}</div>
+    <div class="thread-meta"><span>${escapeHtml(card.sourceLabel ?? source)}</span><span>第 ${card.turnIndex + 1} 轮</span>${card.error === null ? '' : '<span class="card-error-status">失败</span>'}${card.processCount > 0 ? `<span class="card-process-count">工具 ${card.processCount}</span>` : ''}</div>
     <div class="thread-answer">${faceAnswer}${card.error === null ? '' : `<p class="thread-answer-error">本轮失败：${escapeHtml(String(card.error.text ?? '').slice(0, 300))}</p>`}</div>
     <footer><button data-action="show-thread" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" title="查看完整会话" aria-label="查看完整会话"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 8.5 8 2.5l6 6V13.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1-.5-.5Z"/><path d="M6.2 14v-3.6a1.8 1.8 0 0 1 3.6 0V14" /></svg>详情</button><button data-action="open-dsh" data-thread="${card.dshThreadId}" data-seq="${Number.isInteger(card.sourceSeq) ? card.sourceSeq : ''}" title="在 DSH 中打开" aria-label="在 DSH 中打开"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.5H4.5A1.5 1.5 0 0 0 3 5v6.5A1.5 1.5 0 0 0 4.5 13H11a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M9.5 3.5h3v3M12.4 3.6 7.5 8.5"/></svg>DSH</button><button data-action="archive-thread" data-thread="${card.dshThreadId}" title="归档此会话" aria-label="归档此会话"><svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 5h11M5.5 7v5.5a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1V7"/><path d="M4 5 5 2.8a.7.7 0 0 1 .6-.4h4.8a.7.7 0 0 1 .6.4L12 5M6 9.5h4"/></svg>归档</button></footer>
   </article>`
@@ -2410,11 +2499,15 @@ function cancelRegionWork() {
 
 function ensureCanvasGraph(threads) {
   if (canvasGraphCache?.workspace === state.workspace && canvasGraphCache.revision === canvasGraphRevision
-    && canvasGraphCache.focusedThreadId === state.focusedThreadId) return
-  // Lay out the complete workspace before filtering, so focusing never moves
-  // automatically positioned cards or changes the saved drag coordinates.
-  const allCards = conversationCards(threads)
-  const scopedCards = scopedConversationCards(allCards, threads)
+    && canvasGraphCache.focusedThreadId === state.focusedThreadId && canvasGraphCache.mapMode === state.mapMode
+    && canvasGraphCache.showArchivedTasks === state.showArchivedTasks) return
+  // The task map is a separate projection: only task cards and their blocks,
+  // merged across captain sessions. The conversation map keeps its own graph.
+  const taskMode = state.mapMode === 'task'
+  const allCards = taskMode ? taskMapCards(threads) : conversationCards(threads)
+  // Focusing is a conversation concept; the task map always covers the whole
+  // workspace.
+  const scopedCards = taskMode ? allCards : scopedConversationCards(allCards, threads)
   const graph = conversationGraphView(scopedCards)
   const index = new SynapseCache.RegionIndex(1024, TASK_CARD_WIDTH, CARD_HEIGHT)
   const children = new Map()
@@ -2431,7 +2524,7 @@ function ensureCanvasGraph(threads) {
       if (Number.isInteger(message?.sourceSeq)) byMessage.set(`${card.dshThreadId}:${message.sourceSeq}`, card.id)
     }
   }
-  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, focusedThreadId: state.focusedThreadId, graph, index, children, byMessage,
+  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, focusedThreadId: state.focusedThreadId, mapMode: state.mapMode, showArchivedTasks: state.showArchivedTasks, graph, index, children, byMessage,
     allById: new Map(allCards.map(card => [card.id, card])), scopeCardIds: new Set(scopedCards.map(card => card.id)), latestByThread,
     threadById: new Map(threads.map(thread => [thread.id, thread])) }
   state.canvasCards = graph.cards
@@ -2652,6 +2745,15 @@ function canvasScopeControls(threads) {
   return `<div class="canvas-control-group canvas-scope-controls" role="group" aria-label="地图显示范围"><button type="button" data-action="show-workspace" aria-pressed="${!focused}" ${state.draft !== null ? 'disabled' : ''}>全工作区</button><button type="button" data-action="focus-thread" aria-pressed="${focused}" title="只显示选中会话及其派生分支" ${!canFocus || state.draft !== null ? 'disabled' : ''}>聚焦会话</button></div>`
 }
 
+function mapModeControls() {
+  const task = state.mapMode === 'task'
+  return `<div class="canvas-control-group map-mode-controls" role="group" aria-label="地图模式"><button type="button" data-action="map-mode" data-map-mode="task" aria-pressed="${task}" title="只看任务：跨全部队长会话按任务合并">任务地图</button><button type="button" data-action="map-mode" data-map-mode="session" aria-pressed="${!task}" title="按会话查看全部轮次">会话地图</button></div>`
+}
+
+function archivedTaskControls() {
+  return `<button type="button" class="archived-task-toggle" data-action="toggle-archived-tasks" aria-pressed="${state.showArchivedTasks}" title="显示已归档的任务，点开后可恢复">${state.showArchivedTasks ? '隐藏已归档' : '已归档'}</button>`
+}
+
 function canvasBottomControls() {
   return `<div class="canvas-bottom-controls" data-morph-key="canvas-bottom-controls">
     <div class="canvas-controls canvas-control-group canvas-tool-controls" role="group" aria-label="画布工具">
@@ -2721,9 +2823,10 @@ function renderCanvas() {
   const focusedThread = threads.find(thread => thread.id === state.focusedThreadId)
   const focusLabel = focusedThread === undefined ? '' : `<div class="canvas-focus-label" title="${escapeHtml(threadListTitle(focusedThread))}"><strong>聚焦：${escapeHtml(threadListTitle(focusedThread))}</strong><span>含派生分支</span></div>`
   const focusEmpty = focusedThread !== undefined && cards.length === 0 ? '<div class="canvas-focus-empty">该会话及其分支还没有可显示的对话。</div>' : ''
-  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${canvasScopeControls(threads)}
+  const taskEmpty = state.mapMode === 'task' && cards.length === 0 ? '<div class="canvas-focus-empty">还没有可显示的任务。在汇报里用 &lt;!--task:id--&gt; 包住内容后，这里会按任务汇总全部队长会话；已归档的任务可以从上方「已归档」里找回。</div>' : ''
+  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${mapModeControls()}${state.mapMode === 'task' ? archivedTaskControls() : canvasScopeControls(threads)}
     <button type="button" class="canvas-more-button" data-morph-key="canvas-more-menu" data-canvas-menu="more" title="更多画布操作" aria-label="更多画布操作" aria-haspopup="menu" aria-controls="synapse-canvas-more-menu" aria-expanded="${activeCanvasMenu?.kind === 'more'}"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="3" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="13" cy="8" r=".8"/></svg></button></div>`
-  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="group-layer" data-morph-key="groups:${escapeHtml(state.workspace?.id ?? '')}" aria-hidden="true">${conversationGroupLayer(cards)}</div><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
+  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="${state.mapMode === 'task' ? '任务地图' : '会话地图'}，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="group-layer" data-morph-key="groups:${escapeHtml(state.workspace?.id ?? '')}" aria-hidden="true">${conversationGroupLayer(cards)}</div><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}${taskEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
 }
 
 function isProcessMessage(message) {
@@ -2940,7 +3043,7 @@ function render() {
   const choices = workspaceChoices()
   const selectedWorkspaceId = state.selectedDshWorkspaceId ?? workspace?.id
   const detailAvailable = currentThread() !== null
-  const canvasTabs = `<nav class="canvas-tabs" aria-label="会话地图视图"><button class="${state.mode === 'canvas' ? 'active' : ''}" data-action="show-canvas">地图</button><button class="${state.mode === 'thread' ? 'active' : ''}" data-action="show-thread" data-thread="${state.activeId ?? ''}" ${detailAvailable ? '' : 'disabled'}>详情</button></nav>`
+  const canvasTabs = `<nav class="canvas-tabs" aria-label="Synapse 视图"><button class="${state.mode === 'canvas' ? 'active' : ''}" data-action="show-canvas">地图</button><button class="${state.mode === 'thread' ? 'active' : ''}" data-action="show-thread" data-thread="${state.activeId ?? ''}" ${detailAvailable ? '' : 'disabled'}>详情</button></nav>`
   morphInto(app, `<main class="synapse-shell ${state.sidebarCollapsed ? 'sidebar-collapsed' : ''}">
     <aside class="sidebar">
       <div class="sidebar-brand-row"><div class="brand" aria-label="Synapse"><svg class="brand-mark" aria-hidden="true" viewBox="0 0 32 32" fill="none"><path d="M9 10.5 16 7l7 3.5M9 10.5v8L16 22m0-15v15m7-11.5v8L16 22"/><circle cx="9" cy="10" r="2.5"/><circle cx="23" cy="10" r="2.5"/><circle cx="16" cy="23" r="2.5"/></svg><strong>Synapse</strong></div>${state.hostToggleVisible ? '' : `<button class="sidebar-toggle" type="button" data-action="toggle-host-sidebar" aria-label="${state.sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}" title="${state.sidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.75" y="1.75" width="12.5" height="12.5" rx="2.25"/><path d="M6 2v12"/></svg></button>`}</div>
@@ -3902,6 +4005,30 @@ app.addEventListener('click', async event => {
   }
   const thread = state.workspace?.threads.find(item => item.id === button.dataset.thread)
   try {
+    if (button.dataset.action === 'map-mode' && button.dataset.mapMode !== undefined) {
+      const next = button.dataset.mapMode === 'session' ? 'session' : 'task'
+      if (next !== state.mapMode) {
+        state.mapMode = next
+        state.selectedCardId = null
+        state.inspectorCardId = null
+        state.inspectorOpening = false
+        state.focusedThreadId = null
+        state.canvasViewInitialized = false
+        invalidateCanvasGraph()
+        render()
+      }
+      return
+    }
+    if (button.dataset.action === 'toggle-archived-tasks') {
+      state.showArchivedTasks = !state.showArchivedTasks
+      invalidateCanvasGraph()
+      render()
+      return
+    }
+    if ((button.dataset.action === 'archive-task' || button.dataset.action === 'restore-task') && button.dataset.taskId !== undefined) {
+      await setTaskArchived(button.dataset.taskId, button.dataset.action === 'archive-task')
+      return
+    }
     if (button.dataset.action === 'open-settings') { openSettings(); return }
     if (performCanvasAction(button.dataset.action)) return
     if (button.dataset.action === 'canvas-tool') { setCanvasTool(button.dataset.canvasTool); return }

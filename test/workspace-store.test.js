@@ -475,3 +475,19 @@ test('reads a closed session log from disk so its bodies stay available', { skip
   assert.equal(bodies['1'].text, '老问题')
   assert.equal(bodies['2'].text, '老回答')
 })
+
+test('persists archived task ids beside the threads', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-synapse-hidden-tasks-'))
+  const dataFile = join(directory, 'state.json')
+  const store = new WorkspaceStore(dataFile)
+  const workspace = await store.create('任务')
+  await store.setTaskHidden(workspace.id, 'harness-closeout', true)
+
+  let reopened = new WorkspaceStore(dataFile)
+  assert.deepEqual((await reopened.get(workspace.id)).hiddenTaskIds, ['harness-closeout'])
+
+  await store.setTaskHidden(workspace.id, 'harness-closeout', false)
+  reopened = new WorkspaceStore(dataFile)
+  assert.deepEqual((await reopened.get(workspace.id)).hiddenTaskIds, [])
+  await assert.rejects(store.setTaskHidden(workspace.id, '', true))
+})
