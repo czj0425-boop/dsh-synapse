@@ -877,6 +877,17 @@ function connectorPath(fromPosition, toPosition) {
   return `M ${fromX} ${fromY} C ${fromX} ${fromY + bend}, ${toX} ${toY - bend}, ${toX} ${toY}`
 }
 
+// A task card is a container, not a chain node: its edge into the first turn is
+// drawn from the wide card's bottom edge in the task's own colour.
+function taskConnectorPath(fromPosition, toPosition) {
+  const fromX = fromPosition.x + TASK_CARD_WIDTH / 2
+  const fromY = fromPosition.y + TASK_CARD_HEIGHT
+  const toX = toPosition.x + CARD_WIDTH / 2
+  const toY = toPosition.y
+  const bend = Math.min(110, Math.max(36, Math.abs(toY - fromY) * .2))
+  return 'M ' + fromX + ' ' + fromY + ' C ' + fromX + ' ' + (fromY + bend) + ', ' + toX + ' ' + (toY - bend) + ', ' + toX + ' ' + toY
+}
+
 function connectorPathFromElements(fromCard, toCard) {
   const fromX = Number.parseFloat(fromCard.style.left) + CARD_WIDTH / 2
   const fromY = Number.parseFloat(fromCard.style.top) + CARD_HEIGHT
@@ -924,7 +935,8 @@ function refreshCardConnectors(cardId) {
     if (fromCard === undefined || toCard === undefined) continue
     // Data-driven endpoints: the counterpart card may be unmounted (outside
     // the viewport) but its position is still authoritative.
-    path.setAttribute('d', connectorPath(fromCard.position, toCard.position))
+    if (toCard.kind === 'task') continue
+    path.setAttribute('d', fromCard.kind === 'task' ? taskConnectorPath(fromCard.position, toCard.position) : connectorPath(fromCard.position, toCard.position))
   }
 }
 
@@ -932,8 +944,10 @@ function initialCanvasCamera(cards) {
   const draft = state.draft?.kind === 'new' ? { id: 'draft:new', position: { x: 86, y: 82 } } : draftPlacement(cards)
   // Focus the active conversation's latest turn, not its first: after many
   // rounds the canvas should open where work is happening, at the newest card.
-  const activeCards = state.activeId === null || state.activeId === undefined ? [] : cards.filter(card => card.dshThreadId === state.activeId)
-  const active = activeCards.at(-1)
+  // Grouped threads append task and member cards after the turn cards, so
+  // "latest" is the highest turn index, never whichever card is last.
+  const activeCards = state.activeId === null || state.activeId === undefined ? [] : cards.filter(card => card.dshThreadId === state.activeId && card.kind !== 'task')
+  const active = activeCards.reduce((latest, card) => latest === undefined || (card.turnIndex ?? 0) >= (latest.turnIndex ?? 0) ? card : latest, undefined)
   const focus = draft ?? active ?? cards[0]
   const position = focus?.position
   if (position === undefined) return { x: 0, y: 0 }
@@ -948,6 +962,12 @@ function placeConversationCards(cards) {
   }))
   const occupied = new SynapseCache.RegionIndex()
   for (const card of cards) {
+    // Task cards are containers: they keep their lane slot and never take part
+    // in the collision pass, so grouping cannot shove unrelated cards around.
+    if (card.kind === 'task') {
+      card.position = { x: Math.round(card.naturalPosition.x), y: Math.max(82, Math.round(card.naturalPosition.y)) }
+      continue
+    }
     const position = saved.get(card.id)
     if (position !== undefined) {
       card.position = position
@@ -976,19 +996,39 @@ function layoutConversationGraph(cards, threads) {
     children.push(thread.id)
     childrenByThread.set(thread.parentId, children)
   }
-  const laneByThread = new Map()
+  const threadOrder = []
+  const visitedThreads = new Set()
   const visitThread = threadId => {
     const stack = [threadId]
     while (stack.length > 0) {
       const id = stack.pop()
-      if (laneByThread.has(id)) continue
-      laneByThread.set(id, laneByThread.size)
+      if (visitedThreads.has(id)) continue
+      visitedThreads.add(id)
+      threadOrder.push(id)
       const children = childrenByThread.get(id) ?? []
       for (let index = children.length - 1; index >= 0; index--) stack.push(children[index])
     }
   }
   for (const thread of threads) if (thread.parentId === null) visitThread(thread.id)
   for (const thread of threads) visitThread(thread.id)
+
+  // A task card owns a lane beside its thread, so interleaved tasks keep one
+  // column each; task turns sit indented under the card's colour stripe.
+  // A task card and its members share one lane; ungrouped turns keep the thread lane.
+  const laneOfCard = card => card.taskId === undefined ? card.dshThreadId : card.dshThreadId + '#task:' + card.taskId
+  const taskLanes = new Map()
+  for (const card of cards) {
+    if (card.kind !== 'task') continue
+    if (!taskLanes.has(card.dshThreadId)) taskLanes.set(card.dshThreadId, [])
+    taskLanes.get(card.dshThreadId).push(laneOfCard(card))
+  }
+  const laneIndex = new Map()
+  for (const threadId of threadOrder) {
+    if (!laneIndex.has(threadId)) laneIndex.set(threadId, laneIndex.size)
+    for (const key of taskLanes.get(threadId) ?? []) if (!laneIndex.has(key)) laneIndex.set(key, laneIndex.size)
+  }
+  const laneX = card => 86 + (laneIndex.get(laneOfCard(card)) ?? 0) * (CARD_WIDTH + CARD_GAP_X_V)
+    + (card.kind === 'task' || card.taskId === undefined ? 0 : TASK_INDENT_X)
 
   const byId = new Map(cards.map(card => [card.id, card]))
   const positioned = new Map()
@@ -1001,13 +1041,14 @@ function layoutConversationGraph(cards, threads) {
       chain.push(current)
       current = current.parentId === null ? undefined : byId.get(current.parentId)
     }
-    let parentPosition = current === undefined ? undefined : positioned.get(current.id)
+    let parentCard = current
     while (chain.length > 0) {
       const next = chain.pop()
-      const position = { x: 86 + (laneByThread.get(next.dshThreadId) ?? 0) * (CARD_WIDTH + CARD_GAP_X_V),
-        y: parentPosition === undefined ? 82 : parentPosition.y + CARD_HEIGHT + CARD_GAP_Y }
+      const parentPosition = parentCard === undefined ? undefined : positioned.get(parentCard.id)
+      const position = { x: laneX(next),
+        y: parentPosition === undefined ? 82 : parentPosition.y + cardHeight(parentCard) + CARD_GAP_Y }
       positioned.set(next.id, position)
-      parentPosition = position
+      parentCard = next
     }
     return positioned.get(card.id)
   }
@@ -1064,6 +1105,7 @@ function conversationCards(threads) {
         naturalPosition,
         position,
         positionLocked,
+        at: question.at,
         question: question.text,
         questionMessage: question,
         turnMessages,
@@ -1124,7 +1166,249 @@ function conversationCards(threads) {
       card.parentId = state.branchAnchors.get(card.dshThreadId) ?? inheritedTurn?.id ?? null
     }
   }
-  return layoutConversationGraph(cards, threads)
+  // Task grouping is display-only: it rewires card parents, never threads.
+  const grouped = applyThreadTaskGroups(cardsByThread)
+  const groupedCards = cards.filter(card => !grouped.removed.has(card.id))
+  groupedCards.push(...grouped.cards)
+  return layoutConversationGraph(groupedCards, threads)
+}
+
+// Task grouping is a display layer: it rewires card parents inside one thread,
+// never the thread tree and never the projection. A message carries one or more
+// paired blocks: <!--task:ID--> ... <!--/task:ID-->. Text outside the pairs is
+// main-line content. A thread with no valid block at all falls back to heuristic
+// segmentation, and every card produced that way is labelled "≈".
+const TASK_BLOCK_PATTERN = /<!--\s*(\/)?task:([^>]*?)-->/g
+const TASK_COMMENT_PATTERN = /<!--\s*\/?task:[^>]*?-->/g
+const TASK_ID_SHAPE = /^(?:task-\d+|harness-[a-z0-9-]+|proj-[a-z-]+|[0-9a-f]{8}|[a-z][a-z0-9-]{2,40})$/
+// The card width comes from the canvas, but a few tests slice this block alone;
+// fall back to the shipped width so the constants always evaluate.
+const TASK_CARD_WIDTH = (typeof CARD_WIDTH === 'number' ? CARD_WIDTH : 310) + 60
+const TASK_CARD_HEIGHT = 64
+const TASK_INDENT_X = 32
+const TASK_COLORS = Object.freeze(['#3478f6', '#2f9e6e', '#c2410c', '#7c3aed', '#b45309', '#0e7490', '#be185d', '#4d7c0f'])
+const GUESS_COLOR = '#9ca3af'
+// Fallback thresholds, measured on ~/.dsh/synapse/workspaces.json (492
+// consecutive turn pairs): the idle gap sits between p75 (3.8 min) and p90
+// (14.9 min); the similarity floor stays below p5 (0.30), so it only fires on
+// a real vocabulary jump and never on a short follow-up such as "继续".
+const TOPIC_IDLE_MS = 10 * 60 * 1000
+const TOPIC_SIMILARITY_FLOOR = .15
+const TOPIC_MIN_QUESTION = 12
+const TOPIC_MARKERS = Object.freeze(['换个话题', '换话题', '另外', '还有', '顺便', '顺带', '对了', '再问', '另一个问题', '题外话', '插一句'])
+const TOPIC_REPEAT_RATIO = .3
+const warnedUnclosed = new Set()
+
+// HTML comments never render; strip them from any text the canvas shows or
+// quotes, so a card body never carries the marker itself.
+function stripTaskComments(text) {
+  return String(text ?? '').replace(TASK_COMMENT_PATTERN, '')
+}
+
+function warnUnclosedTask(id, text) {
+  const key = id + ':' + String(text ?? '').slice(0, 80)
+  if (warnedUnclosed.has(key)) return
+  warnedUnclosed.add(key)
+  if (warnedUnclosed.size > 200) warnedUnclosed.clear()
+  console.warn('[synapse] task block "' + id + '" is not closed; it runs to the end of the message')
+}
+
+/**
+ * Split one message into paired task blocks and the main-line remainder.
+ * A malformed id or a stray closer is just an HTML comment: it is stripped
+ * from the visible text and never opens a block.
+ */
+function taskBlocks(text) {
+  const source = String(text ?? '')
+  const entries = []
+  const main = []
+  let cursor = 0
+  let open = null
+  for (const match of source.matchAll(TASK_BLOCK_PATTERN)) {
+    const closing = match[1] === '/'
+    const id = match[2].trim()
+    if (open === null) {
+      if (closing || !TASK_ID_SHAPE.test(id)) continue
+      main.push(source.slice(cursor, match.index))
+      open = { id, start: match.index + match[0].length }
+      continue
+    }
+    if (!closing || id !== open.id) continue
+    entries.push({ id: open.id, text: stripTaskComments(source.slice(open.start, match.index)).trim() })
+    cursor = match.index + match[0].length
+    open = null
+  }
+  if (open !== null) {
+    const tail = stripTaskComments(source.slice(open.start)).trim()
+    entries.push({ id: open.id, text: tail, unclosed: true })
+    warnUnclosedTask(open.id, tail)
+    cursor = source.length
+  }
+  main.push(source.slice(cursor))
+  return { main: stripTaskComments(main.join('\n')).trim(), entries }
+}
+
+function turnTaskIds(card) {
+  const counts = new Map()
+  for (const message of [card.questionMessage, card.answer]) {
+    if (typeof message?.text !== 'string') continue
+    for (const entry of taskBlocks(message.text).entries) counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1)
+  }
+  return counts
+}
+
+function taskColor(id) {
+  let hash = 0
+  for (let index = 0; index < id.length; index++) hash = (hash * 31 + id.charCodeAt(index)) >>> 0
+  return TASK_COLORS[hash % TASK_COLORS.length]
+}
+
+function cardHeight(card) { return card?.kind === 'task' ? TASK_CARD_HEIGHT : CARD_HEIGHT }
+
+function topicTokens(text) {
+  const lower = String(text ?? '').toLowerCase()
+  const tokens = new Set()
+  for (const match of lower.matchAll(/[a-z0-9_]+/g)) tokens.add(match[0])
+  const han = [...lower.replace(/[^\u4e00-\u9fff]/g, '')]
+  for (let index = 0; index + 1 < han.length; index++) tokens.add(han[index] + han[index + 1])
+  return tokens
+}
+
+function topicSimilarity(a, b) {
+  if (a.size === 0 || b.size === 0) return 0
+  let shared = 0
+  for (const token of a) if (b.has(token)) shared++
+  return shared / (a.size + b.size - shared)
+}
+
+function topicBreak(previous, next) {
+  const question = String(next.question ?? '')
+  if (TOPIC_MARKERS.some(marker => question.includes(marker))) return true
+  const gap = Date.parse(next.at) - Date.parse(previous.at)
+  if (Number.isFinite(gap) && gap >= TOPIC_IDLE_MS) return true
+  const length = [...question.replace(/\s+/g, '')].length
+  return length >= TOPIC_MIN_QUESTION
+    && topicSimilarity(topicTokens(previous.question + ' ' + (previous.answerText ?? '')), topicTokens(question)) < TOPIC_SIMILARITY_FLOOR
+}
+
+function topicTitle(text, boilerplate) {
+  const lines = String(text ?? '').split(/\r?\n/).map(line => line.replace(/[*_#>\u0060]/g, '').trim())
+  const usable = lines.filter(line => line !== '' && !/^[【·#>]/.test(line) && !line.endsWith('：') && !boilerplate.has(line))
+  const line = usable[0] ?? lines.find(item => item !== '') ?? ''
+  const cleaned = line.replace(/^[\w\u4e00-\u9fff（）()]{1,12}：/, '').trim()
+  return cleaned.slice(0, 28) || '未命名话题'
+}
+
+// Prompt templates repeat the same header lines every turn; drop them before
+// picking a title, otherwise a fallback card just repeats boilerplate.
+function repeatedLines(cards) {
+  const counts = new Map()
+  for (const card of cards) for (const line of String(card.question ?? '').split(/\r?\n/)) {
+    // Normalise exactly like topicTitle does, or the picked line never matches
+    // the boilerplate it was counted as.
+    const clean = line.replace(/[*_#>\u0060]/g, '').trim()
+    if (clean !== '') counts.set(clean, (counts.get(clean) ?? 0) + 1)
+  }
+  const floor = Math.max(3, Math.ceil(cards.length * TOPIC_REPEAT_RATIO))
+  const repeated = new Set()
+  for (const [line, count] of counts) if (count >= floor) repeated.add(line)
+  return repeated
+}
+
+function assignGuessedTopics(cards) {
+  if (cards.length < 2) return
+  const boilerplate = repeatedLines(cards)
+  let topicIndex = 0
+  for (let index = 0; index < cards.length; index++) {
+    const card = cards[index]
+    if (index > 0) {
+      const previous = cards[index - 1]
+      if (topicBreak({ question: previous.question, at: previous.at, answerText: previous.answer?.text }, card)) topicIndex++
+    }
+    card.topicIndex = topicIndex
+    card.topicGuessed = true
+    card.topicTitle = '≈ ' + topicTitle(card.question, boilerplate)
+  }
+}
+
+/**
+ * Marker grouping wins over the guess. A message may report several tasks at
+ * once, so a turn that carries N task ids becomes N member cards, one per task
+ * card; the same id later in the thread merges into the existing card.
+ * Unmarked turns keep a linear chain of their own and are dimmed whenever the
+ * thread actually contains task groups.
+ */
+function applyThreadTaskGroups(cardsByThread) {
+  const results = { cards: [], removed: new Set() }
+  for (const [threadId, cards] of cardsByThread) {
+    if (cards.length === 0) continue
+    const blocks = cards.map(card => turnTaskIds(card))
+    if (!blocks.some(counts => counts.size > 0)) { assignGuessedTopics(cards); continue }
+    const lineage = new Map(cards.map(card => [card.id, card.parentId]))
+    const ordered = []
+    const memberCards = []
+    for (let index = 0; index < cards.length; index++) {
+      const card = cards[index]
+      const counts = blocks[index]
+      if (counts.size === 0) { ordered.push({ card, taskId: null, origin: card }); continue }
+      results.removed.add(card.id)
+      for (const [taskId, count] of counts) {
+        const member = { ...card, id: card.id + ':task:' + taskId, positionKey: card.positionKey + ':task:' + taskId,
+          taskId, blockCount: count, naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
+        ordered.push({ card: member, taskId, origin: card })
+        memberCards.push(member)
+      }
+    }
+    const groups = new Map()
+    for (const item of ordered) {
+      if (item.taskId === null) continue
+      if (!groups.has(item.taskId)) groups.set(item.taskId, { id: item.taskId, members: [], blocks: 0 })
+      const group = groups.get(item.taskId)
+      group.members.push(item.card)
+      group.blocks += item.card.blockCount
+    }
+    let taskIndex = 0
+    for (const group of groups.values()) {
+      const firstItem = ordered.find(item => item.card === group.members[0])
+      const firstIndex = ordered.indexOf(firstItem)
+      const last = group.members.at(-1)
+      const before = firstIndex > 0 ? ordered[firstIndex - 1].card : null
+      const card = {
+        id: threadId + ':task:' + group.id,
+        kind: 'task',
+        taskId: group.id,
+        taskTitle: group.id.startsWith('task-') ? group.id : '任务 ' + group.id,
+        dshThreadId: threadId,
+        parentId: before !== null ? before.id : (lineage.get(firstItem.origin.id) ?? null),
+        positionKey: threadId + ':task-index:' + taskIndex++,
+        turnCount: group.members.length,
+        blockCount: group.blocks,
+        lastAt: last.at,
+        status: last.error ? 'stuck' : last === ordered.at(-1).card ? 'active' : 'done',
+        naturalPosition: { x: 86, y: 82 },
+        position: { x: 86, y: 82 },
+        positionLocked: false,
+      }
+      group.card = card
+      results.cards.push(card)
+    }
+    let previousMain = null
+    for (const [index, item] of ordered.entries()) {
+      const card = item.card
+      card.grouped = true
+      if (item.taskId === null) {
+        card.parentId = previousMain !== null ? previousMain.id : (index === 0 ? (lineage.get(item.origin.id) ?? null) : null)
+        card.dimmed = true
+        previousMain = card
+        continue
+      }
+      const group = groups.get(item.taskId)
+      const memberIndex = group.members.indexOf(card)
+      card.parentId = memberIndex === 0 ? group.card.id : group.members[memberIndex - 1].id
+    }
+    results.cards.push(...memberCards)
+  }
+  return results
 }
 
 function conversationThreadScope(threads, rootId) {
@@ -1276,7 +1560,25 @@ function canvasConnectors(cards) {
   return links.join('')
 }
 
+function taskCard(card) {
+  const collapsed = state.collapsedCardIds.has(card.id)
+  const status = card.status ?? 'done'
+  const statusLabel = status === 'active' ? '进行中' : status === 'stuck' ? '卡住' : '已完成'
+  const lastAt = Date.parse(card.lastAt)
+  const time = Number.isFinite(lastAt) ? new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+  return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
+    <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务轮次' : '折叠任务轮次'}">
+      <span class="task-card-stripe" aria-hidden="true"></span>
+      <span class="task-status task-status-${status}" aria-hidden="true" title="${statusLabel}"></span>
+      <strong class="task-card-title">${escapeHtml(card.taskTitle)}</strong>
+      <span class="task-card-meta">${card.blockCount ?? card.turnCount ?? 0} 块${time === '' ? '' : ' · 最后 ' + time}</span>
+      <svg class="task-card-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="${collapsed ? 'm6 4 4 4-4 4' : 'm4 6 4 4 4-4'}"/></svg>
+    </button>
+  </article>`
+}
+
 function conversationCard(card, graph, overview = false) {
+  if (card.kind === 'task') return taskCard(card)
   if (!overview) card = hydratedCard(card)
   const selected = card.id === state.selectedCardId ? 'selected' : ''
   const source = card.parentId === null ? 'DSH 会话' : card.turnIndex === 0 ? 'DSH 分支' : '追问'
@@ -1288,13 +1590,15 @@ function conversationCard(card, graph, overview = false) {
   const foldLabel = collapsed ? '展开后续对话' : '折叠后续对话'
   const foldButton = childCount === 0 || card.canContinue === true ? '' : `<button class="graph-fold-button${collapsed ? ' collapsed' : ''}" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${foldLabel}" title="${foldLabel}"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8h9"/>${collapsed ? '<path d="M8 3.5v9"/>' : ''}</svg></button>`
   const branchButton = childCount === 0 || card.canContinue === true || !Number.isInteger(card.answer?.sourceSeq) ? '' : `<button class="graph-branch-button" data-action="open-branch" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" data-seq="${card.answer.sourceSeq}" aria-label="在新对话中分支" title="在新对话中分支"><svg aria-hidden="true" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.0762 1.37207C14.0846 1.37228 14.9021 2.19077 14.9023 3.19922C14.9022 4.20772 14.0847 5.02518 13.0762 5.02539C12.2967 5.02539 11.6325 4.53691 11.3701 3.84961H4.35547C4.79397 4.26458 5.15861 4.7644 5.41699 5.33496L7.10645 9.06738C7.88526 10.7875 9.55104 11.9228 11.4189 12.0371C11.7085 11.4109 12.3411 10.9756 13.0762 10.9756C14.0843 10.9759 14.9023 11.7936 14.9023 12.8018C14.9023 13.81 14.0843 14.6277 13.0762 14.6279C12.2534 14.6279 11.5574 14.0832 11.3291 13.335C8.9868 13.1879 6.89981 11.7612 5.92285 9.60352L4.23242 5.87109C3.67503 4.64033 2.44878 3.84961 1.09766 3.84961V2.54883C1.10665 2.54883 1.11601 2.54975 1.125 2.5498L11.3701 2.54883C11.6326 1.86151 12.2969 1.37207 13.0762 1.37207ZM13.0762 12.2764C12.7858 12.2764 12.5508 12.5114 12.5508 12.8018C12.5508 13.0921 12.7858 13.3281 13.0762 13.3281C13.3664 13.3279 13.6025 13.092 13.6025 12.8018C13.6025 12.5115 13.3664 12.2766 13.0762 12.2764ZM13.0762 2.67285C12.7855 2.67285 12.55 2.90861 12.5498 3.19922C12.5499 3.48987 12.7855 3.72559 13.0762 3.72559C13.3667 3.72538 13.6024 3.48975 13.6025 3.19922C13.6023 2.90874 13.3666 2.67306 13.0762 2.67285Z" fill="currentColor"/></svg></button>`
-  const answerText = String(card.answer?.text ?? '')
+  // Keep the canvas slice self-contained: tests render this card without the
+  // grouping helpers, so the marker strip is local rather than a helper call.
+  const answerText = String(card.answer?.text ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
   const faceAnswer = overview
     ? `<p class="card-overview-summary">${escapeHtml(answerText.slice(0, 180) || (card.error === null ? '等待助手回复' : '本轮未完成'))}</p>`
     : card.answer === null ? (card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
       : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), !card.answer.pending)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer.pending ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
-  const question = String(card.question ?? '').slice(0, 800)
-  return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
+  const question = String(card.question ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '').slice(0, 800)
+  return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${card.dimmed ? ' thread-card-dim' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>
     ${continueButton}${foldButton}${branchButton}
     <div class="thread-card-head" data-card-drag-title><span class="topic-dot"></span><button class="thread-title" data-action="select-card" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" title="单击阅读 · 拖动移动 · 双击查看完整会话：${escapeHtml(question)}">${escapeHtml(question)}</button></div>
@@ -1997,11 +2301,11 @@ function ensureCanvasGraph(threads) {
   const allCards = conversationCards(threads)
   const scopedCards = scopedConversationCards(allCards, threads)
   const graph = conversationGraphView(scopedCards)
-  const index = new SynapseCache.RegionIndex()
+  const index = new SynapseCache.RegionIndex(1024, TASK_CARD_WIDTH, CARD_HEIGHT)
   const children = new Map()
   const byMessage = new Map()
   const latestByThread = new Map()
-  for (const card of allCards) latestByThread.set(card.dshThreadId, card)
+  for (const card of allCards) if (card.kind !== 'task') latestByThread.set(card.dshThreadId, card)
   for (const card of graph.cards) {
     index.set(card)
     if (card.parentId !== null) {
@@ -2168,9 +2472,13 @@ function refreshRegionConnectors() {
     edges.add(id)
     const card = state.canvasCardsById.get(id)
     const parent = state.canvasCardsById.get(card?.parentId)
-    if (!card || !parent) return
-    const active = card.dshThreadId === state.activeId && parent.dshThreadId === state.activeId
-    links.push(`<path data-morph-key="${escapeHtml(card.id)}" class="${active ? 'active-connector' : ''}" data-from="${escapeHtml(parent.id)}" data-to="${escapeHtml(card.id)}" d="${connectorPath(parent.position, card.position)}"></path>`)
+    // A task card is a container, not a chain node: no edge comes into it.
+    if (!card || !parent || card.kind === 'task') return
+    const taskLink = parent.kind === 'task'
+    const active = !taskLink && card.dshThreadId === state.activeId && parent.dshThreadId === state.activeId
+    const path = taskLink ? taskConnectorPath(parent.position, card.position) : connectorPath(parent.position, card.position)
+    const style = taskLink ? ` style="stroke:${taskColor(parent.taskId)}"` : ''
+    links.push(`<path data-morph-key="${escapeHtml(card.id)}" class="${active ? 'active-connector' : ''}${taskLink ? ' task-connector' : ''}" data-from="${escapeHtml(parent.id)}" data-to="${escapeHtml(card.id)}" d="${path}"${style}></path>`)
   }
   for (const card of regionView.cards) {
     add(card.id)
@@ -2245,6 +2553,40 @@ function canvasBottomControls() {
   </div>`
 }
 
+/**
+ * Group layer: background bands for guessed topics plus the vertical guide that
+ * ties a task card's stripe to its turn cards. Display only, never interactive.
+ */
+function conversationGroupLayer(cards) {
+  const parts = []
+  for (const task of cards) {
+    if (task.kind !== 'task' || state.collapsedCardIds.has(task.id)) continue
+    const members = cards.filter(card => card.parentId === task.id)
+    if (members.length === 0) continue
+    const bottom = Math.max(...members.map(card => card.position.y + CARD_HEIGHT))
+    const height = Math.max(0, bottom - task.position.y - TASK_CARD_HEIGHT)
+    parts.push(`<div class="task-guide" style="left:${task.position.x + 3}px;top:${task.position.y + TASK_CARD_HEIGHT}px;height:${height}px;background:${taskColor(task.taskId)}"></div>`)
+  }
+  const bands = new Map()
+  const threadCards = new Map()
+  for (const card of cards) {
+    threadCards.set(card.dshThreadId, (threadCards.get(card.dshThreadId) ?? 0) + 1)
+    if (card.topicGuessed !== true) continue
+    const key = card.dshThreadId + ':topic:' + card.topicIndex
+    if (!bands.has(key)) bands.set(key, [])
+    bands.get(key).push(card)
+  }
+  for (const band of bands.values()) {
+    if ((threadCards.get(band[0].dshThreadId) ?? 0) < 2) continue
+    const left = Math.min(...band.map(card => card.position.x))
+    const top = Math.min(...band.map(card => card.position.y))
+    const bottom = Math.max(...band.map(card => card.position.y + CARD_HEIGHT))
+    const title = band[0].topicTitle ?? '≈ 未命名话题'
+    parts.push(`<div class="topic-band" style="left:${left - 26}px;top:${top - 34}px;width:${CARD_WIDTH + 52}px;height:${bottom - top + 44}px"><span class="topic-band-label" style="background:${GUESS_COLOR}"></span><span class="topic-band-title">${escapeHtml(title)}</span><span class="topic-band-meta">${band.length} 轮</span></div>`)
+  }
+  return parts.join('')
+}
+
 function renderCanvas() {
   const threads = visibleThreads(state.workspace?.threads ?? [])
   if (threads.length === 0 && state.draft?.kind !== 'new') {
@@ -2272,7 +2614,7 @@ function renderCanvas() {
   const focusEmpty = focusedThread !== undefined && cards.length === 0 ? '<div class="canvas-focus-empty">该会话及其分支还没有可显示的对话。</div>' : ''
   const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${canvasScopeControls(threads)}
     <button type="button" class="canvas-more-button" data-morph-key="canvas-more-menu" data-canvas-menu="more" title="更多画布操作" aria-label="更多画布操作" aria-haspopup="menu" aria-controls="synapse-canvas-more-menu" aria-expanded="${activeCanvasMenu?.kind === 'more'}"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="3" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="13" cy="8" r=".8"/></svg></button></div>`
-  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
+  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="会话地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="group-layer" data-morph-key="groups:${escapeHtml(state.workspace?.id ?? '')}" aria-hidden="true">${conversationGroupLayer(cards)}</div><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
 }
 
 function isProcessMessage(message) {
@@ -2386,7 +2728,7 @@ function inspectorProcessEntries(messages) {
 }
 
 function renderCardInspector(card) {
-  if (card === undefined) return ''
+  if (card === undefined || card.kind === 'task') return ''
   card = hydratedCard(card)
   const { thread, messages } = messagesForCard(card)
   if (thread === null) return ''

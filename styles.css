@@ -707,3 +707,35 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
 }
 .canvas-controls .canvas-more-button { height: 36px; min-width: 36px; border: 1px solid var(--select-border); border-radius: 9px; background: var(--select-surface); }
 .canvas-controls .canvas-more-button:hover, .canvas-controls .canvas-more-button[aria-expanded="true"] { background: var(--select-hover); }
+
+/* Task grouping layer. A task card is a container, not a turn: it keeps the
+   card's own lane, its turns are indented under the colour stripe, and turns
+   that belong to no task are dimmed so the grouped branches stand out. */
+.group-layer { position: absolute; inset: 0; pointer-events: none; }
+.task-guide { position: absolute; width: 2px; border-radius: 1px; opacity: .55; }
+.topic-band { position: absolute; border: 1px dashed #d5dbe3; border-radius: 12px; background: rgba(148,163,184,.05); }
+.topic-band-label { position: absolute; top: -1px; left: 14px; width: 6px; height: 6px; transform: translateY(-50%); border-radius: 50%; }
+.topic-band-title { position: absolute; top: -19px; left: 26px; max-width: 250px; overflow: hidden; color: #6b7280; font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.topic-band-meta { position: absolute; top: -18px; left: 284px; color: #9ca3af; font-size: 10px; }
+.task-card { display: block; width: 370px; height: 64px; border-radius: 9px; box-shadow: 0 2px 8px rgba(33,48,67,.06); overflow: hidden; }
+.task-card:hover, .task-card:focus-within { box-shadow: 0 4px 12px rgba(33,48,67,.1); }
+.task-card-row { display: flex; width: 100%; height: 100%; align-items: center; gap: 8px; border: 0; background: none; padding: 0 12px 0 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.task-card-row:hover { background: rgba(148,163,184,.06); }
+.task-card-stripe { align-self: stretch; width: 6px; flex: none; background: var(--task-color); }
+.task-status { width: 8px; height: 8px; flex: none; margin-left: 6px; border-radius: 50%; }
+.task-status-active { background: #22c55e; }
+.task-status-done { background: #c3cad4; }
+.task-status-stuck { background: #ef4444; }
+.task-card-title { flex: 1; min-width: 0; overflow: hidden; color: #1f2937; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+.task-card-meta { flex: none; color: #8a97a8; font-size: 11px; white-space: nowrap; }
+.task-card-chevron { width: 14px; height: 14px; flex: none; fill: none; stroke: #8a97a8; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
+.task-card-row:hover .task-card-chevron { stroke: #374151; }
+.thread-card-dim { opacity: .75; border-color: #e3e8ee; box-shadow: none; }
+.thread-card-dim:hover { opacity: 1; }
+.connectors path.task-connector { stroke-width: 2; }
+[data-theme="dark"] .task-card { background: #1c2027; border-color: #333a44; }
+[data-theme="dark"] .task-card-title { color: #e5e7eb; }
+[data-theme="dark"] .task-card-meta, [data-theme="dark"] .topic-band-title, [data-theme="dark"] .topic-band-meta { color: #9aa4b2; }
+[data-theme="dark"] .topic-band { border-color: #333a44; background: rgba(148,163,184,.06); }
+[data-theme="dark"] .thread-card-dim { opacity: .7; border-color: #2b3139; }
+
