@@ -4,7 +4,8 @@ import vm from 'node:vm'
 import test from 'node:test'
 
 async function loadRenderer() {
-  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+  // Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
   const helpers = await readFile(new URL('../browser-cache.js', import.meta.url), 'utf8')
   const escape = source.slice(source.indexOf('const escapeHtml'), source.indexOf('const formatTime'))
   const renderer = source.slice(source.indexOf('function inlineMarkdown'), source.indexOf('function overlapsCard'))

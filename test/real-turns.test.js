@@ -9,7 +9,8 @@ import vm from 'node:vm'
 import { apply, WorkspaceStore } from '../index.js'
 import { bodiesFromEvents, LOG_LIMITS, SessionLogReader } from '../session-bodies.js'
 
-const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+// Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
 const cacheSource = await readFile(new URL('../browser-cache.js', import.meta.url), 'utf8')
 const snippet = (from, to) => source.slice(source.indexOf(from), source.indexOf(to, source.indexOf(from)))
 const textBlock = text => ({ type: 'text', text })
@@ -70,7 +71,7 @@ function oldThread(raw = events(), sessionId = 'session-old') {
 function canvas() {
   const state = { branchAnchors: new Map(), cardPositions: new Map(), liveReplies: new Map(),
     historyBySession: new Map(), pendingReplies: new Map(), collapsedCardIds: new Set() }
-  const context = vm.createContext({ state, CARD_WIDTH: 310, CARD_HEIGHT: 276, CARD_GAP_Y: 42,
+  const context = vm.createContext({ state, CARD_WIDTH: 310, CARD_HEIGHT: 276, CARD_GAP_X_V: 60, CARD_GAP_Y: 42,
     CAMERA_INSET_X: 56, CAMERA_INSET_Y: 56, hydratedMessage: (_thread, message) => message })
   vm.runInContext([
     cacheSource,

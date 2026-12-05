@@ -271,6 +271,22 @@ test('groups DSH sessions by their working directory', async () => {
   assert.deepEqual(new Set(workspaces.map(workspace => workspace.cwd)), new Set(['C:\\work\\alpha', 'C:\\work\\beta']))
 })
 
+test('treats slash, trailing slash and case variants of one cwd as one workspace', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-synapse-cwd-key-'))
+  const store = new WorkspaceStore(join(directory, 'state.json'))
+  await store.syncSessions([{ id: 'one', title: '一', cwd: 'C:\\Users\\PC\\Project', blank: false }])
+  // The projection path and the sync path must agree on the same key.
+  await store.projectSession(hostSession({ id: 'two', header: { cwd: 'c:/users/pc/project/' }, inheritedEventCount: 0, events: [] }))
+  await store.syncSessions([{ id: 'three', title: '三', cwd: 'C:\\Users\\PC\\Project\\', blank: false }])
+  let workspaces = await store.list()
+  assert.equal(workspaces.length, 1, 'all three spellings resolve to one workspace')
+  assert.equal(workspaces[0].cwd, 'C:\\Users\\PC\\Project', 'the display cwd keeps its original spelling')
+
+  await store.syncSessions([{ id: 'other', title: '别处', cwd: 'C:\\Users\\PC\\Other', blank: false }])
+  workspaces = await store.list()
+  assert.equal(workspaces.length, 2, 'a genuinely different directory is never merged')
+})
+
 test('syncs non-blank DSH sessions into the matching canvas', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-synapse-sync-'))
   const store = new WorkspaceStore(join(directory, 'state.json'))

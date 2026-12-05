@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 
-const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+// Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
 const cacheSource = await readFile(new URL('../browser-cache.js', import.meta.url), 'utf8')
 const snippet = (from, to) => {
   const start = source.indexOf(from)
@@ -42,7 +43,7 @@ function harness(threads = [thread('other'), thread('root'), thread('child', 'ro
   let rendered = ''
   const context = vm.createContext({
     Element, HTMLElement,
-    CARD_WIDTH: 310, CARD_HEIGHT: 276, CARD_GAP_Y: 42, CAMERA_INSET_X: 56, CAMERA_INSET_Y: 56,
+    CARD_WIDTH: 310, CARD_HEIGHT: 276, CARD_GAP_X_V: 60, CARD_GAP_Y: 42, CAMERA_INSET_X: 56, CAMERA_INSET_Y: 56,
     state: {
       workspace: { id: 'workspace-a', threads }, activeId: 'root', selectedCardId: null,
       focusedThreadId: null, canvasFocusRevision: 0,

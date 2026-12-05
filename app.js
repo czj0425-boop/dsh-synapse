@@ -1197,6 +1197,11 @@ const TOPIC_SIMILARITY_FLOOR = .15
 const TOPIC_MIN_QUESTION = 12
 const TOPIC_MARKERS = Object.freeze(['换个话题', '换话题', '另外', '还有', '顺便', '顺带', '对了', '再问', '另一个问题', '题外话', '插一句'])
 const TOPIC_REPEAT_RATIO = .3
+// Off by default: on the real corpus the heuristic turned one 475-turn thread
+// into 79 segments (and a 23-turn one into 21), which reads as noise, not as
+// grouping. Set to true to show guessed segments; their titles then carry the
+// "≈" prefix and a grey stripe.
+const TOPIC_GUESS_FALLBACK = false
 const warnedUnclosed = new Set()
 
 // HTML comments never render; strip them from any text the canvas shows or
@@ -1248,13 +1253,16 @@ function taskBlocks(text) {
   return { main: stripTaskComments(main.join('\n')).trim(), entries }
 }
 
-function turnTaskIds(card) {
-  const counts = new Map()
-  for (const message of [card.questionMessage, card.answer]) {
-    if (typeof message?.text !== 'string') continue
-    for (const entry of taskBlocks(message.text).entries) counts.set(entry.id, (counts.get(entry.id) ?? 0) + 1)
-  }
-  return counts
+function firstLine(text) {
+  return String(text ?? '').split(/\r?\n/).map(line => line.trim()).find(line => line !== '')?.slice(0, 120) ?? ''
+}
+
+function turnBlockParts(card) {
+  const question = taskBlocks(card.question ?? '')
+  const answer = taskBlocks(card.answer?.text ?? '')
+  const ids = []
+  for (const entry of [...question.entries, ...answer.entries]) if (!ids.includes(entry.id)) ids.push(entry.id)
+  return { question, answer, ids }
 }
 
 function taskColor(id) {
@@ -1338,24 +1346,43 @@ function assignGuessedTopics(cards) {
  * Unmarked turns keep a linear chain of their own and are dimmed whenever the
  * thread actually contains task groups.
  */
-function applyThreadTaskGroups(cardsByThread) {
+function applyThreadTaskGroups(cardsByThread, { guess = TOPIC_GUESS_FALLBACK } = {}) {
   const results = { cards: [], removed: new Set() }
   for (const [threadId, cards] of cardsByThread) {
     if (cards.length === 0) continue
-    const blocks = cards.map(card => turnTaskIds(card))
-    if (!blocks.some(counts => counts.size > 0)) { assignGuessedTopics(cards); continue }
+    const parts = cards.map(card => turnBlockParts(card))
+    if (!parts.some(part => part.ids.length > 0)) {
+      if (guess) assignGuessedTopics(cards)
+      continue
+    }
     const lineage = new Map(cards.map(card => [card.id, card.parentId]))
     const ordered = []
     const memberCards = []
+    const mainCards = []
     for (let index = 0; index < cards.length; index++) {
       const card = cards[index]
-      const counts = blocks[index]
-      if (counts.size === 0) { ordered.push({ card, taskId: null, origin: card }); continue }
+      const part = parts[index]
+      if (part.ids.length === 0) { ordered.push({ card, taskId: null, origin: card }); continue }
       results.removed.add(card.id)
-      for (const [taskId, count] of counts) {
-        const member = { ...card, id: card.id + ':task:' + taskId, positionKey: card.positionKey + ':task:' + taskId,
-          taskId, blockCount: count, naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
-        ordered.push({ card: member, taskId, origin: card })
+      // Only text outside every block belongs to the main line; each task member
+      // keeps just its own block, so one report cannot leak into another task.
+      if (part.question.main !== '' || part.answer.main !== '') {
+        const mainCard = { ...card, id: card.id + ':main', positionKey: card.positionKey + ':main',
+          question: part.question.main || stripTaskComments(card.question ?? '').trim() || '（主线）',
+          answer: card.answer === null || card.answer === undefined ? null : { ...card.answer, text: part.answer.main },
+          naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
+        ordered.push({ card: mainCard, taskId: null, origin: card })
+        mainCards.push(mainCard)
+      }
+      for (const id of part.ids) {
+        const questionBlocks = part.question.entries.filter(entry => entry.id === id).map(entry => entry.text).filter(Boolean)
+        const answerBlocks = part.answer.entries.filter(entry => entry.id === id).map(entry => entry.text).filter(Boolean)
+        const member = { ...card, id: card.id + ':task:' + id, positionKey: card.positionKey + ':task:' + id,
+          taskId: id, blockCount: questionBlocks.length + answerBlocks.length,
+          taskBody: [...questionBlocks, ...answerBlocks].join('\n\n'),
+          question: firstLine(questionBlocks[0] ?? answerBlocks[0]) || stripTaskComments(card.question ?? '').trim() || id,
+          naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
+        ordered.push({ card: member, taskId: id, origin: card })
         memberCards.push(member)
       }
     }
@@ -1406,7 +1433,10 @@ function applyThreadTaskGroups(cardsByThread) {
       const memberIndex = group.members.indexOf(card)
       card.parentId = memberIndex === 0 ? group.card.id : group.members[memberIndex - 1].id
     }
-    results.cards.push(...memberCards)
+    // The continue button belongs to the newest card only, never to every copy.
+    const tail = ordered.at(-1)
+    for (const item of ordered) if (item.card !== tail.card) item.card.canContinue = false
+    results.cards.push(...memberCards, ...mainCards)
   }
   return results
 }
@@ -1592,11 +1622,14 @@ function conversationCard(card, graph, overview = false) {
   const branchButton = childCount === 0 || card.canContinue === true || !Number.isInteger(card.answer?.sourceSeq) ? '' : `<button class="graph-branch-button" data-action="open-branch" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" data-seq="${card.answer.sourceSeq}" aria-label="在新对话中分支" title="在新对话中分支"><svg aria-hidden="true" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.0762 1.37207C14.0846 1.37228 14.9021 2.19077 14.9023 3.19922C14.9022 4.20772 14.0847 5.02518 13.0762 5.02539C12.2967 5.02539 11.6325 4.53691 11.3701 3.84961H4.35547C4.79397 4.26458 5.15861 4.7644 5.41699 5.33496L7.10645 9.06738C7.88526 10.7875 9.55104 11.9228 11.4189 12.0371C11.7085 11.4109 12.3411 10.9756 13.0762 10.9756C14.0843 10.9759 14.9023 11.7936 14.9023 12.8018C14.9023 13.81 14.0843 14.6277 13.0762 14.6279C12.2534 14.6279 11.5574 14.0832 11.3291 13.335C8.9868 13.1879 6.89981 11.7612 5.92285 9.60352L4.23242 5.87109C3.67503 4.64033 2.44878 3.84961 1.09766 3.84961V2.54883C1.10665 2.54883 1.11601 2.54975 1.125 2.5498L11.3701 2.54883C11.6326 1.86151 12.2969 1.37207 13.0762 1.37207ZM13.0762 12.2764C12.7858 12.2764 12.5508 12.5114 12.5508 12.8018C12.5508 13.0921 12.7858 13.3281 13.0762 13.3281C13.3664 13.3279 13.6025 13.092 13.6025 12.8018C13.6025 12.5115 13.3664 12.2766 13.0762 12.2764ZM13.0762 2.67285C12.7855 2.67285 12.55 2.90861 12.5498 3.19922C12.5499 3.48987 12.7855 3.72559 13.0762 3.72559C13.3667 3.72538 13.6024 3.48975 13.6025 3.19922C13.6023 2.90874 13.3666 2.67306 13.0762 2.67285Z" fill="currentColor"/></svg></button>`
   // Keep the canvas slice self-contained: tests render this card without the
   // grouping helpers, so the marker strip is local rather than a helper call.
-  const answerText = String(card.answer?.text ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
+  // A task member renders only its own block; the rest of the turn stays on the
+  // main-line card, so two tasks in one message never share a body.
+  const answerText = String(card.taskBody ?? card.answer?.text ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
+  const bodyless = card.taskBody === undefined && card.answer === null
   const faceAnswer = overview
     ? `<p class="card-overview-summary">${escapeHtml(answerText.slice(0, 180) || (card.error === null ? '等待助手回复' : '本轮未完成'))}</p>`
-    : card.answer === null ? (card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
-      : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), !card.answer.pending)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer.pending ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
+    : bodyless ? (card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
+      : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), card.answer?.pending !== true)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer?.pending === true ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
   const question = String(card.question ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '').slice(0, 800)
   return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${card.dimmed ? ' thread-card-dim' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>

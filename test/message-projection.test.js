@@ -4,7 +4,8 @@ import test from 'node:test'
 import vm from 'node:vm'
 
 async function loadMessagesFromEvents() {
-  const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+  // Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
   const start = source.indexOf('function messagesFromEvents')
   const end = source.indexOf('async function loadThreadHistory')
   const context = { globalThis: {} }

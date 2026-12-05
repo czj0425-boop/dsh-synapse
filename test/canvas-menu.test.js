@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 
-const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+// Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
 function snippet(from, to) {
   const start = source.indexOf(from)
   const end = source.indexOf(to, start + from.length)

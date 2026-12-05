@@ -390,7 +390,7 @@ export class WorkspaceStore {
     if (relevant.length === 0) return null
     return this.mutate(() => {
       if (this.state.hiddenSessionIds.includes(session.id)) return { changed: false, value: null }
-      let workspace = this.state.workspaces.find(item => item.kind === 'dsh' && item.cwd === sessionCwd(session))
+      let workspace = this.state.workspaces.find(item => item.kind === 'dsh' && cwdKey(item.cwd) === cwdKey(sessionCwd(session)))
       const existing = workspace?.threads.find(thread => thread.dshSessionId === session.id)
       // An empty/injected message must not manufacture a new canvas node.
       if (existing === undefined && !relevant.some(event => event.type === 'session/title' || event.type === 'tool/call' || event.type === 'tool/result' || projectableEvent(event) !== null)) return { changed: false, value: null }
@@ -590,7 +590,7 @@ export class WorkspaceStore {
   }
 
   dshWorkspace(cwd, fallbackTitle) {
-    let workspace = this.state.workspaces.find(item => item.kind === 'dsh' && item.cwd === cwd)
+    let workspace = this.state.workspaces.find(item => item.kind === 'dsh' && cwdKey(item.cwd) === cwdKey(cwd))
     if (workspace !== undefined) return workspace
     const now = new Date().toISOString()
     workspace = { id: randomUUID(), kind: 'dsh', cwd, title: workspaceTitle(cwd, fallbackTitle), createdAt: now, updatedAt: now, threads: [] }
@@ -1078,6 +1078,16 @@ function sessionCwd(session) {
   // old `header.meta.cwd` fallback never matched a real header field.
   const cwd = session.header?.cwd
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : '未指定工作目录'
+}
+
+/**
+ * 比较用的 cwd 归一化键。
+ * Windows 上同一个目录会以 `C:/x/y` 和 `C:\x\y` 两种写法上报（实测踩过：本机因此多出一个
+ * 同名工作区，4 条会话被分到影子工作区里）。全等比较会把它们当成两个目录，所以比较一律走这里；
+ * 展示用的 `cwd` 字段保持原样，不改写。
+ */
+function cwdKey(cwd) {
+  return String(cwd).replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
 }
 
 function workspaceTitle(cwd, fallbackTitle) {

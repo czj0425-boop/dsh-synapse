@@ -3,7 +3,8 @@ import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
 
-const source = await readFile(new URL('../app.js', import.meta.url), 'utf8')
+// Normalise line endings: a CRLF checkout must not break source slicing.
+const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
 const cacheSource = await readFile(new URL('../browser-cache.js', import.meta.url), 'utf8')
 const start = source.indexOf('function overlapsCard')
 const end = source.indexOf('function canvasConnectors')
@@ -21,7 +22,8 @@ function harness() {
   vm.createContext(context)
   vm.runInContext(cacheSource + '\n' + source.slice(start, end)
     + ';globalThis.conversationCards = conversationCards;globalThis.taskBlocks = taskBlocks;'
-    + 'globalThis.stripTaskComments = stripTaskComments;globalThis.taskColor = taskColor', context)
+    + 'globalThis.stripTaskComments = stripTaskComments;globalThis.taskColor = taskColor;'
+    + 'globalThis.assignGuessedTopics = assignGuessedTopics', context)
   return { context, warnings }
 }
 
@@ -42,6 +44,41 @@ test('one message with two paired blocks becomes one member per task card', () =
     assert.equal(members[0].parentId, task.id)
   }
   assert.equal(cards.some(card => card.id === 'thread-a:turn:1'), false, 'the raw turn card is replaced by its members')
+  assert.equal(cards.find(card => card.taskId === 'harness-closeout' && card.kind !== 'task').taskBody, '收尾报告')
+  assert.equal(cards.find(card => card.taskId === 'task-14' && card.kind !== 'task').taskBody, '任务卡改动')
+  // The user's question lives outside both blocks, so it stays on the main card.
+  const main = cards.find(card => card.id.endsWith(':main'))
+  assert.ok(main)
+  assert.equal(main.question, '汇报一下')
+  assert.equal(main.answer.text, '')
+})
+
+test('a block-free remainder stays on the main card and never leaks into a task body', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('帮我收尾', 1, '2026-12-05T10:00:00Z'),
+    turn('开场白 <!--task:task-1-->甲任务的进展<!--/task:task-1--> 中间的话 <!--task:task-2-->乙任务的进展<!--/task:task-2--> 结尾', 2, '2026-12-05T10:01:00Z', 'assistant'),
+  ])])
+  const first = cards.find(card => card.taskId === 'task-1' && card.kind !== 'task')
+  const second = cards.find(card => card.taskId === 'task-2' && card.kind !== 'task')
+  assert.equal(first.taskBody, '甲任务的进展')
+  assert.equal(second.taskBody, '乙任务的进展')
+  const main = cards.find(card => card.id.endsWith(':main'))
+  assert.match(main.answer.text, /开场白[\s\S]*中间的话[\s\S]*结尾/)
+  assert.equal(main.answer.text.includes('甲任务的进展'), false)
+  assert.equal(main.answer.text.includes('乙任务的进展'), false)
+})
+
+test('the same id twice in one message merges into one member card', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('继续收尾', 1, '2026-12-05T10:00:00Z'),
+    turn('<!--task:task-9-->第一段<!--/task:task-9--> 中间 <!--task:task-9-->第二段<!--/task:task-9-->', 2, '2026-12-05T10:01:00Z', 'assistant'),
+  ])])
+  const members = cards.filter(card => card.taskId === 'task-9' && card.kind !== 'task')
+  assert.equal(members.length, 1)
+  assert.equal(members[0].blockCount, 2)
+  assert.equal(members[0].taskBody, '第一段\n\n第二段')
 })
 
 test('an unclosed block still attributes the tail and warns once', () => {
@@ -90,4 +127,18 @@ test('displayed text drops the comment markers', () => {
   assert.equal(parsed.entries[0].text, '块内容')
   assert.match(parsed.main, /主线[\s\S]*尾巴/)
   assert.equal(parsed.main.includes('<!--'), false)
+})
+
+test('the guessed fallback is off by default, and the splitter itself still works', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('第一个话题，讨论画布布局', 1, '2026-12-05T10:00:00Z'),
+    turn('完全不同的另一个话题，间隔一小时', 2, '2026-12-05T11:00:00Z'),
+  ])])
+  assert.equal(cards.some(card => card.topicGuessed === true), false, 'nothing is guessed unless the switch is on')
+  const manual = [{ question: '第一个话题，讨论画布布局', at: '2026-12-05T10:00:00Z' },
+    { question: '完全不同的另一个话题，间隔一小时', at: '2026-12-05T11:00:00Z', answer: null }]
+  context.assignGuessedTopics(manual)
+  assert.equal(manual[1].topicIndex, 1)
+  assert.ok(manual[1].topicTitle.startsWith('≈ '))
 })
