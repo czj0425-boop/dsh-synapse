@@ -4,76 +4,113 @@ import test from 'node:test'
 import vm from 'node:vm'
 
 const source = (await readFile(new URL('../app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
-const cacheSource = await readFile(new URL('../browser-cache.js', import.meta.url), 'utf8')
-const start = source.indexOf('function overlapsCard')
-const end = source.indexOf('function canvasConnectors')
-assert.ok(start >= 0 && end > start, 'app.js must keep the canvas slice')
+const slice = (from, to) => {
+  const start = source.indexOf(from)
+  const end = source.indexOf(to, start + from.length)
+  assert.ok(start >= 0 && end > start, 'missing source boundary: ' + from)
+  return source.slice(start, end)
+}
 
-function harness() {
-  const context = {
-    globalThis: {}, CARD_WIDTH: 310, CARD_HEIGHT: 276, CARD_GAP_Y: 42, CARD_GAP_X_V: 60,
-    CAMERA_INSET_X: 56, CAMERA_INSET_Y: 56,
-    console: { warn() {} },
-    messagesFor: thread => thread.messages,
-    threadListTitle: thread => thread.dshSessionTitle ?? thread.title,
-    state: { branchAnchors: new Map(), cardPositions: new Map(), liveReplies: new Map(), collapsedCardIds: new Set(),
-      workspace: { id: 'workspace-a', hiddenTaskIds: [] }, mapMode: 'task', showArchivedTasks: false },
-  }
-  vm.createContext(context)
-  vm.runInContext(cacheSource + '\n' + source.slice(start, end)
-    + ';globalThis.taskMapCards = taskMapCards;globalThis.conversationCards = conversationCards', context)
+const allTasks = [
+  {
+    id: 'alpha', title: 'Alpha', status: 'doing', updatedAt: '2026-12-06T00:20:00+08:00',
+    blocks: [
+      { at: '2026-12-06T00:20:00+08:00', text: '第三块', source: 'lead' },
+      { at: '2026-12-05T23:40:00+08:00', text: '第一块', source: 'lead' },
+      { at: '2026-12-06T00:00:00+08:00', text: '第二块', source: 'lead' },
+    ],
+  },
+  {
+    id: 'beta', title: 'Beta', status: 'done', updatedAt: '2026-12-05T22:00:00+08:00',
+    blocks: [{ at: '2026-12-05T22:00:00+08:00', text: '唯一一块', source: 'lead' }],
+  },
+]
+
+function harness(tasks = allTasks, { hidden = [], showArchived = false, collapsed = [] } = {}) {
+  const context = vm.createContext({
+    CARD_WIDTH: 310, CARD_GAP_X_V: 60,
+    state: {
+      tasks, cardPositions: new Map(), collapsedCardIds: new Set(collapsed), showArchivedTasks: showArchived,
+      workspace: { id: 'workspace-a', hiddenTaskIds: hidden },
+    },
+  })
+  vm.runInContext(slice('const TASK_CARD_WIDTH', 'function conversationThreadScope(')
+    + ';globalThis.taskMapCards = taskMapCards', context)
   return context
 }
 
-const turn = (text, seq, at) => ({ kind: 'user', text, sourceSeq: seq, at })
-const thread = (id, title, text, at) => ({ id, parentId: null, dshSessionId: 's-' + id, title, messages: [turn(text, 1, at)] })
-const block = (id, body) => '<!--task:' + id + '-->' + body + '<!--/task:' + id + '-->'
-
-test('the task map merges one task id across captain sessions into a single card', () => {
+test('one card per task, blocks sorted by time, file order kept', () => {
   const context = harness()
-  const rotated = thread('thread-a', '队长 · 续 20261204-0205 [已轮换 20261205-1924]', block('harness-closeout', '换班前那次汇报'), '2026-12-04T02:05:00Z')
-  const current = thread('thread-b', '队长 · 续 20261205-1924', block('harness-closeout', '换班后第二次汇报'), '2026-12-05T19:24:00Z')
-  const other = thread('thread-c', '帮洵更换头像', block('harness-closeout', '不是队长的会话'), '2026-12-05T20:00:00Z')
-  const cards = context.taskMapCards([rotated, current, other])
-
-  const tasks = cards.filter(card => card.kind === 'task')
-  assert.equal(tasks.length, 1)
-  assert.equal(tasks[0].taskId, 'harness-closeout')
-  assert.equal(tasks[0].blockCount, 2)
-  assert.equal(tasks[0].sourceCount, 2)
-  assert.equal(tasks[0].sources.length, 2)
-
-  const members = cards.filter(card => card.kind !== 'task')
-  assert.equal(members.length, 2, 'the non-captain session is excluded')
-  assert.deepEqual([...members.map(card => card.parentId)], [tasks[0].id, members[0].id])
-  assert.ok(members.every(card => card.dshThreadId !== 'thread-c'))
-  assert.ok(cards.every(card => card.kind === 'task' || card.taskId !== undefined), 'no main-line cards in the task map')
+  const cards = context.taskMapCards()
+  assert.equal(cards.length, 2)
+  assert.deepEqual(Array.from(cards, card => card.taskId), ['alpha', 'beta'])
+  assert.deepEqual(Array.from(cards, card => card.blockCount), [3, 1])
+  assert.deepEqual(Array.from(cards[0].blocks, block => block.text), ['第一块', '第二块', '第三块'])
+  assert.equal(cards[0].kind, 'task')
+  assert.equal(cards[0].status, 'doing')
+  assert.equal(cards[0].lastAt, '2026-12-06T00:20:00+08:00')
+  assert.equal(cards[1].status, 'done')
 })
 
-test('the task map never leaves a dangling connector', () => {
-  const context = harness()
-  const first = thread('thread-a', '队长', block('harness-closeout', 'A'), '2026-12-05T10:00:00Z')
-  const second = thread('thread-b', '队长 · 续 20261205', block('task-14', 'B'), '2026-12-05T11:00:00Z')
-  const cards = context.taskMapCards([first, second])
-  const ids = new Set(cards.map(card => card.id))
-  for (const card of cards) {
-    assert.ok(card.parentId === null || ids.has(card.parentId), 'parent must exist in the same view: ' + card.id)
-    assert.ok(card.kind === 'task' || card.taskId !== undefined)
-  }
-})
-
-test('archived tasks disappear from the task map and come back through the toggle', () => {
-  const context = harness()
-  const first = thread('thread-a', '队长', block('harness-closeout', 'A'), '2026-12-05T10:00:00Z')
-  context.state.workspace.hiddenTaskIds = ['harness-closeout']
-  assert.equal(context.taskMapCards([first]).length, 0)
-
+test('archived tasks stay hidden until the archived toggle is on', () => {
+  const context = harness(allTasks, { hidden: ['beta'] })
+  assert.deepEqual(Array.from(context.taskMapCards(), card => card.taskId), ['alpha'])
   context.state.showArchivedTasks = true
-  const cards = context.taskMapCards([first])
-  assert.equal(cards.filter(card => card.kind === 'task').length, 1)
-  assert.equal(cards.find(card => card.kind === 'task').archived, true)
+  const shown = context.taskMapCards()
+  assert.deepEqual(Array.from(shown, card => card.taskId), ['alpha', 'beta'])
+  assert.equal(shown[1].archived, true)
 })
 
-test('the task map is the default view', () => {
-  assert.match(source, /mapMode: 'task'/)
+test('a dragged card keeps its saved position across rebuilds', () => {
+  const context = harness()
+  context.state.cardPositions.set('taskmap:task:alpha', { x: 1280, y: 640 })
+  const alpha = context.taskMapCards().find(card => card.taskId === 'alpha')
+  assert.deepEqual({ x: alpha.position.x, y: alpha.position.y }, { x: 1280, y: 640 })
+  assert.equal(alpha.positionLocked, true)
+})
+
+test('the card body lists blocks in time order and folds from the header', () => {
+  const escapeHtml = value => String(value).replace(/[&<>"]/g, character => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;',
+  })[character])
+  const context = vm.createContext({
+    state: { collapsedCardIds: new Set() },
+    escapeHtml,
+    renderMarkdown: text => '<p>' + escapeHtml(text) + '</p>',
+    taskColor: () => '#3478f6',
+  })
+  vm.runInContext(slice('function taskCard(', 'function conversationCard(') + ';globalThis.taskCard = taskCard', context)
+  const [alpha, beta] = harness().taskMapCards()
+  const html = context.taskCard(alpha)
+  assert.match(html, /3 块 · 最后 00:20/)
+  assert.match(html, /data-action="toggle-card-children"/)
+  const order = ['第一块', '第二块', '第三块'].map(text => html.indexOf(text))
+  assert.ok(order.every(index => index >= 0) && order[0] < order[1] && order[1] < order[2])
+
+  context.state.collapsedCardIds.add(alpha.id)
+  assert.doesNotMatch(context.taskCard(alpha), /第一块/)
+  assert.match(context.taskCard(beta), /唯一一块/)
+})
+
+test('the client reloads /synapse/api/tasks so a file edit reaches the map without restarting', async () => {
+  const replies = [
+    [{ id: 'alpha', title: 'Alpha', status: 'doing', blocks: [{ at: '2026-12-05T23:40:00+08:00', text: '第一块' }] }],
+    [{ id: 'alpha', title: 'Alpha', status: 'doing', blocks: [{ at: '2026-12-05T23:40:00+08:00', text: '第一块' }, { at: '2026-12-06T00:20:00+08:00', text: '第二块' }] }],
+  ]
+  let latest = replies[0]
+  const paths = []
+  const context = vm.createContext({
+    state: { tasks: [], tasksSignature: '' },
+    api: async path => { paths.push(path); if (replies.length > 0) latest = replies.shift(); return { tasks: latest } },
+    invalidateCanvasGraph() {},
+    canReplaceView: () => false,
+    render() {},
+  })
+  vm.runInContext(slice('async function loadTasks(', 'async function refreshProjection(') + ';globalThis.loadTasks = loadTasks', context)
+  assert.equal(await context.loadTasks({ renderAfter: false }), true)
+  assert.equal(context.state.tasks[0].blocks.length, 1)
+  assert.equal(await context.loadTasks({ renderAfter: false }), true)
+  assert.equal(context.state.tasks[0].blocks.length, 2)
+  assert.equal(await context.loadTasks({ renderAfter: false }), false)
+  assert.deepEqual(paths, ['/synapse/api/tasks', '/synapse/api/tasks', '/synapse/api/tasks'])
 })

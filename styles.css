@@ -711,15 +711,10 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
 /* Task grouping layer. A task card is a container, not a turn: it keeps the
    card's own lane, its turns are indented under the colour stripe, and turns
    that belong to no task are dimmed so the grouped branches stand out. */
-.group-layer { position: absolute; inset: 0; pointer-events: none; }
-.topic-band { position: absolute; border: 1px dashed #d5dbe3; border-radius: 12px; background: rgba(148,163,184,.05); }
-.topic-band-label { position: absolute; top: -1px; left: 14px; width: 6px; height: 6px; transform: translateY(-50%); border-radius: 50%; }
-.topic-band-title { position: absolute; top: -19px; left: 26px; max-width: 250px; overflow: hidden; color: #6b7280; font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
-.topic-band-meta { position: absolute; top: -18px; left: 284px; color: #9ca3af; font-size: 10px; }
-.task-card { display: block; width: 370px; height: 64px; border-radius: 9px; box-shadow: 0 2px 8px rgba(33,48,67,.06); overflow: visible; }
+.task-card { display: block; width: 370px; height: auto; min-height: 64px; border-radius: 9px; box-shadow: 0 2px 8px rgba(33,48,67,.06); overflow: visible; }
 .task-card:hover, .task-card:focus-within { box-shadow: 0 4px 12px rgba(33,48,67,.1); }
 .task-card-stripe { align-self: stretch; width: 6px; flex: none; background: var(--task-color); }
-.task-card-row { display: flex; width: 100%; height: 100%; align-items: center; gap: 8px; overflow: hidden; border: 0; border-radius: 8px; background: none; padding: 0 42px 0 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.task-card-row { display: flex; width: 100%; height: 64px; flex: none; align-items: center; gap: 8px; overflow: hidden; border: 0; border-radius: 8px; background: none; padding: 0 42px 0 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .task-card-row:hover { background: rgba(148,163,184,.06); }
 .task-card .node-handle { z-index: 2; }
 .task-status { width: 8px; height: 8px; flex: none; margin-left: 6px; border-radius: 50%; }
@@ -730,18 +725,27 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
 .task-card-meta { flex: none; color: #8a97a8; font-size: 11px; white-space: nowrap; }
 .task-card-chevron { width: 14px; height: 14px; flex: none; fill: none; stroke: #8a97a8; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
 .task-card-row:hover .task-card-chevron { stroke: #374151; }
+.task-card-blocks { display: flex; max-height: 190px; flex-direction: column; gap: 8px; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid #edf0f4; padding: 9px 12px 11px 20px; }
+.task-block { display: flex; gap: 8px; color: #4b5563; font-size: 12px; line-height: 1.5; }
+.task-block-time { flex: none; padding-top: 1px; color: #9ca3af; font-size: 11px; font-variant-numeric: tabular-nums; }
+.task-block-text { min-width: 0; }
+.task-block-text > :first-child { margin-top: 0; }
+.task-block-text > :last-child { margin-bottom: 0; }
+.task-block-empty { margin: 0; color: #9ca3af; font-size: 12px; }
 .thread-card-dim { opacity: .75; border-color: #e3e8ee; box-shadow: none; }
 .thread-card-dim:hover { opacity: 1; }
 .connectors path.task-connector { stroke-width: 2; }
 [data-theme="dark"] .task-card { background: #1c2027; border-color: #333a44; }
 [data-theme="dark"] .task-card-title { color: #e5e7eb; }
-[data-theme="dark"] .task-card-meta, [data-theme="dark"] .topic-band-title, [data-theme="dark"] .topic-band-meta { color: #9aa4b2; }
-[data-theme="dark"] .topic-band { border-color: #333a44; background: rgba(148,163,184,.06); }
+[data-theme="dark"] .task-card-blocks { border-top-color: #2b3139; }
+[data-theme="dark"] .task-block { color: #c8d1dc; }
+[data-theme="dark"] .task-block-time, [data-theme="dark"] .task-block-empty { color: #8a97a8; }
+[data-theme="dark"] .task-card-meta { color: #9aa4b2; }
 [data-theme="dark"] .thread-card-dim { opacity: .7; border-color: #2b3139; }
 
 
 /* Task archive: the button sits beside the fold chevron, never on the title. */
-.task-card-archive, .task-card-restore { position: absolute; top: 50%; right: 6px; z-index: 3; display: inline-flex; height: 24px; align-items: center; justify-content: center; gap: 4px; transform: translateY(-50%); border: 1px solid #d8e0e8; border-radius: 7px; background: #fff; padding: 0 7px; color: #526174; font-size: 11px; line-height: 1; cursor: pointer; }
+.task-card-archive, .task-card-restore { position: absolute; top: 20px; right: 6px; z-index: 3; display: inline-flex; height: 24px; align-items: center; justify-content: center; gap: 4px; border: 1px solid #d8e0e8; border-radius: 7px; background: #fff; padding: 0 7px; color: #526174; font-size: 11px; line-height: 1; cursor: pointer; }
 .task-card-archive svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.4; }
 .task-card-archive:hover, .task-card-restore:hover { border-color: #9ca3af; color: #111827; }
 .task-card-archived { opacity: .62; border-style: dashed; }

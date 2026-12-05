@@ -107,7 +107,7 @@ const OVERVIEW_ZOOM = .55
 const DETAIL_PAGE_MESSAGES = 40
 const state = {
   summaries: [], workspace: null, activeId: null, selectedCardId: null, mode: 'canvas', zoom: 1, currentDsh: null, sidebarCollapsed: false, hostToggleVisible: true,
-  focusedThreadId: null, canvasFocusRevision: 0, mapMode: 'task', showArchivedTasks: false,
+  focusedThreadId: null, canvasFocusRevision: 0, showArchivedTasks: false, tasks: [], tasksSignature: '',
   dshWorkspaces: [], selectedDshWorkspaceId: null,
   historyBySession: new Map(), historyRequests: new Map(), pendingReplies: new Map(), pendingRpc: new Map(), liveReplies: new Map(),
   // Message bodies are not part of the workspace payload; they are fetched per
@@ -427,7 +427,6 @@ async function openDshWorkspace(id, { renderAfter = true, preserveCanvasCamera =
     state.workspaceDshSignature = JSON.stringify(workspace)
     const currentThread = currentDshThread(state.workspace.threads)
     state.activeId = currentThread?.id ?? (state.workspace.threads.some(thread => thread.id === state.activeId) ? state.activeId : state.workspace.threads[0]?.id ?? null)
-    if (currentThread !== undefined && state.focusedThreadId === null) revealConversationThread(conversationCards(state.workspace.threads), currentThread.id)
     if (renderAfter && canReplaceView()) render()
     await Promise.all(state.workspace.threads.map(thread => loadThreadHistory(thread, false)))
     if (renderAfter && load === state.workspaceLoad && canReplaceView()) render()
@@ -519,6 +518,19 @@ async function refreshCurrentWorkspace() {
     state.activeId = state.workspace.threads[0]?.id ?? null
   }
   if (canReplaceView()) render()
+  return true
+}
+
+/** Re-read the Lead-authored task file. The host serves it by mtime. */
+async function loadTasks({ renderAfter = true } = {}) {
+  const body = await api('/synapse/api/tasks')
+  const tasks = Array.isArray(body.tasks) ? body.tasks : []
+  const signature = JSON.stringify(tasks)
+  if (signature === state.tasksSignature) return false
+  state.tasks = tasks
+  state.tasksSignature = signature
+  invalidateCanvasGraph()
+  if (renderAfter && canReplaceView()) render()
   return true
 }
 
@@ -689,7 +701,7 @@ async function submitDraft() {
   const draft = state.draft
   const text = draft?.text.trim()
   if (draft === null || draft.sending || !text) return
-  const branchPosition = draft.kind === 'branch' && state.workspace !== null ? draftPlacement(conversationCards(state.workspace.threads))?.position : undefined
+  const branchPosition = draft.kind === 'branch' && state.workspace !== null ? draftPlacement(state.canvasCards ?? [])?.position : undefined
   draft.sending = true
   state.error = ''
   render()
@@ -1046,7 +1058,7 @@ function layoutConversationGraph(cards, threads) {
     for (const key of taskLanes.get(threadId) ?? []) if (!laneIndex.has(key)) laneIndex.set(key, laneIndex.size)
   }
   const laneX = card => 86 + (laneIndex.get(laneOfCard(card)) ?? 0) * (CARD_WIDTH + CARD_GAP_X_V)
-    + (card.kind === 'task' || card.taskId === undefined ? 0 : TASK_INDENT_X)
+
 
   const byId = new Map(cards.map(card => [card.id, card]))
   const positioned = new Map()
@@ -1184,144 +1196,17 @@ function conversationCards(threads) {
       card.parentId = state.branchAnchors.get(card.dshThreadId) ?? inheritedTurn?.id ?? null
     }
   }
-  // Task grouping is display-only: it rewires card parents, never threads.
-  const grouped = applyThreadTaskGroups(cardsByThread)
-  const groupedCards = cards.filter(card => !grouped.removed.has(card.id))
-  groupedCards.push(...grouped.cards)
-  return layoutConversationGraph(groupedCards, threads)
+  return layoutConversationGraph(cards, threads)
 }
 
-// Task grouping is a display layer: it rewires card parents inside one thread,
-// never the thread tree and never the projection. A message carries one or more
-// paired blocks: <!--task:ID--> ... <!--/task:ID-->. Text outside the pairs is
-// main-line content. A thread with no valid block at all falls back to heuristic
-// segmentation, and every card produced that way is labelled "≈".
-const TASK_BLOCK_PATTERN = /<!--\s*(\/)?task:([^>]*?)-->/g
-const TASK_COMMENT_PATTERN = /<!--\s*\/?task:[^>]*?-->/g
-const TASK_ID_SHAPE = /^(?:task-\d+|harness-[a-z0-9-]+|proj-[a-z-]+|[0-9a-f]{8}|[a-z][a-z0-9-]{2,40})$/
-// The card width comes from the canvas, but a few tests slice this block alone;
-// fall back to the shipped width so the constants always evaluate.
 const TASK_CARD_WIDTH = (typeof CARD_WIDTH === 'number' ? CARD_WIDTH : 310) + 60
 const TASK_CARD_HEIGHT = 64
-const TASK_INDENT_X = 32
 const TASK_COLORS = Object.freeze(['#3478f6', '#2f9e6e', '#c2410c', '#7c3aed', '#b45309', '#0e7490', '#be185d', '#4d7c0f'])
-const GUESS_COLOR = '#9ca3af'
-// Fallback thresholds, measured on ~/.dsh/synapse/workspaces.json (492
-// consecutive turn pairs): the idle gap sits between p75 (3.8 min) and p90
-// (14.9 min); the similarity floor stays below p5 (0.30), so it only fires on
-// a real vocabulary jump and never on a short follow-up such as "继续".
-const TOPIC_IDLE_MS = 10 * 60 * 1000
-const TOPIC_SIMILARITY_FLOOR = .15
-const TOPIC_MIN_QUESTION = 12
-const TOPIC_MARKERS = Object.freeze(['换个话题', '换话题', '另外', '还有', '顺便', '顺带', '对了', '再问', '另一个问题', '题外话', '插一句'])
-const TOPIC_REPEAT_RATIO = .3
-// Off by default: on the real corpus the heuristic turned one 475-turn thread
-// into 79 segments (and a 23-turn one into 21), which reads as noise, not as
-// grouping. Set to true to show guessed segments; their titles then carry the
-// "≈" prefix and a grey stripe.
-const TOPIC_GUESS_FALLBACK = false
-const warnedUnclosed = new Set()
 
-// Fenced code and inline code are examples, not reports: a marker written
-// inside them never opens a task block. An unclosed fence runs to the end of
-// the message, matching what the markdown renderer shows.
-const FENCE_LINE_PATTERN = /^ {0,3}(`{3,}|~{3,})/
-function codeRanges(text) {
-  const source = String(text ?? '')
-  const ranges = []
-  let offset = 0
-  let open = null
-  for (const line of source.split('\n')) {
-    const end = offset + line.length
-    const match = FENCE_LINE_PATTERN.exec(line)
-    if (open === null) {
-      if (match !== null) open = { marker: match[1], start: offset }
-    } else if (match !== null && match[1][0] === open.marker[0] && match[1].length >= open.marker.length && line.trim() === match[1]) {
-      ranges.push([open.start, end])
-      open = null
-    }
-    offset = end + 1
-  }
-  if (open !== null) ranges.push([open.start, source.length])
-  for (const span of source.matchAll(/(`+)([^`\n]*?)\1/g)) {
-    const start = span.index
-    const stop = start + span[0].length
-    if (ranges.some(([from, to]) => start < to && stop > from)) continue
-    ranges.push([start, stop])
-  }
-  return ranges
-}
-
-function inCodeRanges(ranges, index) {
-  return ranges.some(([start, end]) => index >= start && index < end)
-}
-
-// HTML comments never render; strip them from any text the canvas shows or
-// quotes, so a card body never carries the marker itself. Markers inside code
-// are left alone: they are examples the author wants to see.
-function stripTaskComments(text) {
-  const source = String(text ?? '')
-  const ranges = codeRanges(source)
-  return source.replace(TASK_COMMENT_PATTERN, (match, offset) => inCodeRanges(ranges, offset) ? match : '')
-}
-
-function warnUnclosedTask(id, text) {
-  const key = id + ':' + String(text ?? '').slice(0, 80)
-  if (warnedUnclosed.has(key)) return
-  warnedUnclosed.add(key)
-  if (warnedUnclosed.size > 200) warnedUnclosed.clear()
-  console.warn('[synapse] task block "' + id + '" is not closed; it runs to the end of the message')
-}
-
-/**
- * Split one message into paired task blocks and the main-line remainder.
- * A malformed id or a stray closer is just an HTML comment: it is stripped
- * from the visible text and never opens a block.
- */
-function taskBlocks(text) {
-  const source = String(text ?? '')
-  const entries = []
-  const main = []
-  let cursor = 0
-  let open = null
-  const code = codeRanges(source)
-  for (const match of source.matchAll(TASK_BLOCK_PATTERN)) {
-    if (inCodeRanges(code, match.index)) continue
-    const closing = match[1] === '/'
-    const id = match[2].trim()
-    if (open === null) {
-      if (closing || !TASK_ID_SHAPE.test(id)) continue
-      main.push(source.slice(cursor, match.index))
-      open = { id, start: match.index + match[0].length }
-      continue
-    }
-    if (!closing || id !== open.id) continue
-    entries.push({ id: open.id, text: stripTaskComments(source.slice(open.start, match.index)).trim() })
-    cursor = match.index + match[0].length
-    open = null
-  }
-  if (open !== null) {
-    const tail = stripTaskComments(source.slice(open.start)).trim()
-    entries.push({ id: open.id, text: tail, unclosed: true })
-    warnUnclosedTask(open.id, tail)
-    cursor = source.length
-  }
-  main.push(source.slice(cursor))
-  return { main: stripTaskComments(main.join('\n')).trim(), entries }
-}
-
-function firstLine(text) {
-  return String(text ?? '').split(/\r?\n/).map(line => line.trim()).find(line => line !== '')?.slice(0, 120) ?? ''
-}
-
-// Split cards (task / member / main) are rebuilt on every graph revision, so a
-// drag only survives if the saved coordinate is re-applied here. Before the
-// split existed every visible card was a real turn card and conversationCards
-// already did this lookup; synthesized cards used to inherit positionLocked
-// without a saved entry, which made a drop look like it never happened.
-function restoreCardPosition(card, legacy = null) {
+// Task cards are rebuilt on every graph revision, so a drag only survives if
+// the saved coordinate is re-applied here.
+function restoreCardPosition(card) {
   const saved = state.cardPositions?.get(card.id) ?? state.cardPositions?.get(card.positionKey)
-    ?? (legacy === null ? undefined : state.cardPositions?.get(legacy.id) ?? state.cardPositions?.get(legacy.positionKey))
   if (saved === undefined) {
     card.positionLocked = false
     return card
@@ -1329,32 +1214,6 @@ function restoreCardPosition(card, legacy = null) {
   card.position = { x: saved.x, y: saved.y }
   card.positionLocked = true
   return card
-}
-
-function turnBlockParts(card) {
-  const question = taskBlocks(card.question ?? '')
-  const answer = taskBlocks(card.answer?.text ?? '')
-  const blocks = new Map()
-  const ids = []
-  const scan = parsed => {
-    for (const entry of parsed.entries) {
-      if (!blocks.has(entry.id)) { blocks.set(entry.id, []); ids.push(entry.id) }
-      blocks.get(entry.id).push(entry.text)
-    }
-  }
-  scan(question)
-  scan(answer)
-  // A turn folds several assistant messages, but only the last one becomes the
-  // card body. A block written in an intermediate message still belongs to the
-  // task, so scan the whole turn; the body is assembled from those blocks.
-  if (Array.isArray(card.turnMessages)) {
-    for (const message of card.turnMessages) {
-      if (message === card.questionMessage || message === card.answer) continue
-      if (typeof message?.text !== 'string') continue
-      scan(taskBlocks(message.text))
-    }
-  }
-  return { question, answer, ids, blocks }
 }
 
 function taskColor(id) {
@@ -1365,243 +1224,38 @@ function taskColor(id) {
 
 function cardHeight(card) { return card?.kind === 'task' ? TASK_CARD_HEIGHT : CARD_HEIGHT }
 
-function topicTokens(text) {
-  const lower = String(text ?? '').toLowerCase()
-  const tokens = new Set()
-  for (const match of lower.matchAll(/[a-z0-9_]+/g)) tokens.add(match[0])
-  const han = [...lower.replace(/[^\u4e00-\u9fff]/g, '')]
-  for (let index = 0; index + 1 < han.length; index++) tokens.add(han[index] + han[index + 1])
-  return tokens
-}
-
-function topicSimilarity(a, b) {
-  if (a.size === 0 || b.size === 0) return 0
-  let shared = 0
-  for (const token of a) if (b.has(token)) shared++
-  return shared / (a.size + b.size - shared)
-}
-
-function topicBreak(previous, next) {
-  const question = String(next.question ?? '')
-  if (TOPIC_MARKERS.some(marker => question.includes(marker))) return true
-  const gap = Date.parse(next.at) - Date.parse(previous.at)
-  if (Number.isFinite(gap) && gap >= TOPIC_IDLE_MS) return true
-  const length = [...question.replace(/\s+/g, '')].length
-  return length >= TOPIC_MIN_QUESTION
-    && topicSimilarity(topicTokens(previous.question + ' ' + (previous.answerText ?? '')), topicTokens(question)) < TOPIC_SIMILARITY_FLOOR
-}
-
-function topicTitle(text, boilerplate) {
-  const lines = String(text ?? '').split(/\r?\n/).map(line => line.replace(/[*_#>\u0060]/g, '').trim())
-  const usable = lines.filter(line => line !== '' && !/^[【·#>]/.test(line) && !line.endsWith('：') && !boilerplate.has(line))
-  const line = usable[0] ?? lines.find(item => item !== '') ?? ''
-  const cleaned = line.replace(/^[\w\u4e00-\u9fff（）()]{1,12}：/, '').trim()
-  return cleaned.slice(0, 28) || '未命名话题'
-}
-
-// Prompt templates repeat the same header lines every turn; drop them before
-// picking a title, otherwise a fallback card just repeats boilerplate.
-function repeatedLines(cards) {
-  const counts = new Map()
-  for (const card of cards) for (const line of String(card.question ?? '').split(/\r?\n/)) {
-    // Normalise exactly like topicTitle does, or the picked line never matches
-    // the boilerplate it was counted as.
-    const clean = line.replace(/[*_#>\u0060]/g, '').trim()
-    if (clean !== '') counts.set(clean, (counts.get(clean) ?? 0) + 1)
-  }
-  const floor = Math.max(3, Math.ceil(cards.length * TOPIC_REPEAT_RATIO))
-  const repeated = new Set()
-  for (const [line, count] of counts) if (count >= floor) repeated.add(line)
-  return repeated
-}
-
-function assignGuessedTopics(cards) {
-  if (cards.length < 2) return
-  const boilerplate = repeatedLines(cards)
-  let topicIndex = 0
-  for (let index = 0; index < cards.length; index++) {
-    const card = cards[index]
-    if (index > 0) {
-      const previous = cards[index - 1]
-      if (topicBreak({ question: previous.question, at: previous.at, answerText: previous.answer?.text }, card)) topicIndex++
-    }
-    card.topicIndex = topicIndex
-    card.topicGuessed = true
-    card.topicTitle = '≈ ' + topicTitle(card.question, boilerplate)
-  }
-}
-
 /**
- * Marker grouping wins over the guess. A message may report several tasks at
- * once, so a turn that carries N task ids becomes N member cards, one per task
- * card; the same id later in the thread merges into the existing card.
- * Unmarked turns keep a linear chain of their own and are dimmed whenever the
- * thread actually contains task groups.
+ * Task map: one card per task in ~/.dsh/synapse/tasks.json, never the main
+ * line. The map only renders the file; it parses no report markers.
  */
-function applyThreadTaskGroups(cardsByThread, { guess = TOPIC_GUESS_FALLBACK } = {}) {
-  const results = { cards: [], removed: new Set() }
-  for (const [threadId, cards] of cardsByThread) {
-    if (cards.length === 0) continue
-    const parts = cards.map(card => turnBlockParts(card))
-    if (!parts.some(part => part.ids.length > 0)) {
-      if (guess) assignGuessedTopics(cards)
-      continue
-    }
-    const lineage = new Map(cards.map(card => [card.id, card.parentId]))
-    const ordered = []
-    const memberCards = []
-    const mainCards = []
-    for (let index = 0; index < cards.length; index++) {
-      const card = cards[index]
-      const part = parts[index]
-      if (part.ids.length === 0) { ordered.push({ card, taskId: null, origin: card }); continue }
-      results.removed.add(card.id)
-      // Only text outside every block belongs to the main line; each task member
-      // keeps just its own block, so one report cannot leak into another task.
-      if (part.question.main !== '' || part.answer.main !== '') {
-        const mainCard = { ...card, id: card.id + ':main', positionKey: card.positionKey + ':main',
-          question: part.question.main || stripTaskComments(card.question ?? '').trim() || '（主线）',
-          answer: card.answer === null || card.answer === undefined ? null : { ...card.answer, text: part.answer.main },
-          naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
-        restoreCardPosition(mainCard, card)
-        ordered.push({ card: mainCard, taskId: null, origin: card })
-        mainCards.push(mainCard)
-      }
-      for (const id of part.ids) {
-        // Blocks are collected from every message of the turn, so a report
-        // written in an intermediate assistant message is not lost to the cap.
-        const blockTexts = part.blocks.get(id) ?? []
-        const bodyTexts = blockTexts.filter(Boolean)
-        const member = { ...card, id: card.id + ':task:' + id, positionKey: card.positionKey + ':task:' + id,
-          taskId: id, blockCount: blockTexts.length,
-          taskBody: bodyTexts.join('\n\n'),
-          question: firstLine(bodyTexts[0]) || stripTaskComments(card.question ?? '').trim() || id,
-          naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
-        restoreCardPosition(member)
-        ordered.push({ card: member, taskId: id, origin: card })
-        memberCards.push(member)
-      }
-    }
-    const groups = new Map()
-    for (const item of ordered) {
-      if (item.taskId === null) continue
-      if (!groups.has(item.taskId)) groups.set(item.taskId, { id: item.taskId, members: [], blocks: 0 })
-      const group = groups.get(item.taskId)
-      group.members.push(item.card)
-      group.blocks += item.card.blockCount
-    }
-    let taskIndex = 0
-    for (const group of groups.values()) {
-      const firstItem = ordered.find(item => item.card === group.members[0])
-      const firstIndex = ordered.indexOf(firstItem)
-      const last = group.members.at(-1)
-      const before = firstIndex > 0 ? ordered[firstIndex - 1].card : null
-      const card = {
-        id: threadId + ':task:' + group.id,
-        kind: 'task',
-        taskId: group.id,
-        taskTitle: group.id.startsWith('task-') ? group.id : '任务 ' + group.id,
-        dshThreadId: threadId,
-        parentId: before !== null ? before.id : (lineage.get(firstItem.origin.id) ?? null),
-        positionKey: threadId + ':task-index:' + taskIndex++,
-        turnCount: group.members.length,
-        blockCount: group.blocks,
-        lastAt: last.at,
-        status: last.error ? 'stuck' : last === ordered.at(-1).card ? 'active' : 'done',
-        naturalPosition: { x: 86, y: 82 },
-        position: { x: 86, y: 82 },
-        positionLocked: false,
-      }
-      restoreCardPosition(card)
-      group.card = card
-      results.cards.push(card)
-    }
-    let previousMain = null
-    for (const [index, item] of ordered.entries()) {
-      const card = item.card
-      card.grouped = true
-      if (item.taskId === null) {
-        card.parentId = previousMain !== null ? previousMain.id : (index === 0 ? (lineage.get(item.origin.id) ?? null) : null)
-        card.dimmed = true
-        previousMain = card
-        continue
-      }
-      const group = groups.get(item.taskId)
-      const memberIndex = group.members.indexOf(card)
-      card.parentId = memberIndex === 0 ? group.card.id : group.members[memberIndex - 1].id
-    }
-    // The continue button belongs to the newest card only, never to every copy.
-    const tail = ordered.at(-1)
-    for (const item of ordered) if (item.card !== tail.card) item.card.canContinue = false
-    results.cards.push(...memberCards, ...mainCards)
-  }
-  return results
-}
-
-function isCaptainThread(thread) {
-  // Every captain session (including rotated ones such as
-  // "队长 · 续 20261204-0205 [已轮换 20261205-1924]") starts with this prefix,
-  // while other dispatch-mode sessions (e.g. 帮洵更换头像) do not.
-  return String(thread?.title ?? '').startsWith('队长')
-}
-
-/**
- * Task map: only tasks, never the main line. Reports for one task id are merged
- * across every captain session in this workspace, so the same task keeps one
- * card when the session is rotated. The existing conversation map is untouched.
- */
-function taskMapCards(threads) {
+function taskMapCards() {
   const hidden = new Set(Array.isArray(state.workspace?.hiddenTaskIds) ? state.workspace.hiddenTaskIds : [])
-  const groups = new Map()
-  for (const thread of threads) {
-    if (!isCaptainThread(thread)) continue
-    for (const card of conversationCards([thread])) {
-      if (card.kind === 'task' || card.taskId === undefined) continue
-      if (!groups.has(card.taskId)) groups.set(card.taskId, { id: card.taskId, members: [], threads: [] })
-      const group = groups.get(card.taskId)
-      group.members.push(card)
-      if (!group.threads.some(entry => entry.id === thread.id)) group.threads.push({ id: thread.id, title: threadListTitle(thread) })
-    }
-  }
   const cards = []
   let lane = 0
-  for (const group of groups.values()) {
-    const archived = hidden.has(group.id)
+  for (const task of state.tasks ?? []) {
+    const archived = hidden.has(task.id)
     if (archived && state.showArchivedTasks !== true) continue
-    const members = group.members.sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))
-    const first = members[0]
-    const last = members.at(-1)
-    const task = {
-      id: 'taskmap:task:' + group.id,
+    const blocks = [...(task.blocks ?? [])].sort((a, b) => (Date.parse(a.at) || 0) - (Date.parse(b.at) || 0))
+    const lastAt = blocks.at(-1)?.at || task.updatedAt || ''
+    const card = {
+      id: 'taskmap:task:' + task.id,
       kind: 'task',
-      taskId: group.id,
-      taskTitle: group.id.startsWith('task-') ? group.id : '任务 ' + group.id,
-      dshThreadId: first.dshThreadId,
+      taskId: task.id,
+      taskTitle: task.title || task.id,
+      dshThreadId: null,
       parentId: null,
-      positionKey: 'taskmap:task:' + group.id,
-      turnCount: members.length,
-      blockCount: members.reduce((sum, member) => sum + (member.blockCount ?? 1), 0),
-      lastAt: last.at,
-      status: last.error ? 'stuck' : 'done',
+      positionKey: 'taskmap:task:' + task.id,
+      blockCount: blocks.length,
+      blocks,
+      status: task.status ?? 'doing',
       archived,
-      sourceCount: group.threads.length,
-      sources: group.threads.map(entry => entry.title),
+      lastAt,
       naturalPosition: { x: 86 + lane * (CARD_WIDTH + CARD_GAP_X_V), y: 82 },
       position: { x: 86 + lane * (CARD_WIDTH + CARD_GAP_X_V), y: 82 },
       positionLocked: false,
     }
-    restoreCardPosition(task)
-    cards.push(task)
-    members.forEach((member, index) => {
-      member.id = 'taskmap:' + member.id
-      member.positionKey = 'taskmap:' + member.positionKey
-      member.parentId = index === 0 ? task.id : members[index - 1].id
-      member.sourceLabel = ((group.threads.find(entry => entry.id === member.dshThreadId) ?? {}).title ?? '').slice(0, 24)
-      member.naturalPosition = { x: task.position.x + TASK_INDENT_X, y: task.position.y + TASK_CARD_HEIGHT + CARD_GAP_Y + index * (CARD_HEIGHT + CARD_GAP_Y) }
-      member.position = { ...member.naturalPosition }
-      restoreCardPosition(member)
-      cards.push(member)
-    })
+    restoreCardPosition(card)
+    cards.push(card)
     lane++
   }
   return cards
@@ -1625,11 +1279,6 @@ function conversationThreadScope(threads, rootId) {
     for (const childId of children.get(id) ?? []) if (!ids.has(childId)) pending.push(childId)
   }
   return ids
-}
-
-function scopedConversationCards(cards, threads, rootId = state.focusedThreadId) {
-  const ids = conversationThreadScope(threads, rootId)
-  return ids === null ? cards : cards.filter(card => ids.has(card.dshThreadId))
 }
 
 function conversationGraphView(cards, collapsedCardIds = state.collapsedCardIds) {
@@ -1726,21 +1375,6 @@ function conversationGraphView(cards, collapsedCardIds = state.collapsedCardIds)
   }
 }
 
-function revealConversationThread(cards, threadId) {
-  const byId = new Map(cards.map(card => [card.id, card]))
-  let changed = false
-  for (const target of cards.filter(card => card.dshThreadId === threadId)) {
-    const visited = new Set([target.id])
-    let parentId = target.parentId
-    while (parentId !== null && !visited.has(parentId)) {
-      visited.add(parentId)
-      if (state.collapsedCardIds.delete(parentId)) changed = true
-      parentId = byId.get(parentId)?.parentId ?? null
-    }
-  }
-  if (changed) persistCollapsedCards()
-}
-
 function canvasConnectors(cards) {
   const index = new Map(cards.map(card => [card.id, card]))
   const links = cards.map(card => {
@@ -1756,28 +1390,35 @@ function canvasConnectors(cards) {
   return links.join('')
 }
 
-function taskCard(card) {
+function taskCard(card, overview = false) {
   const collapsed = state.collapsedCardIds.has(card.id)
-  const status = card.status ?? 'done'
+  const status = card.status === 'doing' ? 'active' : card.status === 'stuck' ? 'stuck' : 'done'
   const statusLabel = status === 'active' ? '进行中' : status === 'stuck' ? '卡住' : '已完成'
   const lastAt = Date.parse(card.lastAt)
   const time = Number.isFinite(lastAt) ? new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+  const blocks = (Array.isArray(card.blocks) ? card.blocks : []).map(block => {
+    const at = Date.parse(block.at)
+    const stamp = Number.isFinite(at) ? new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
+    return `<div class="task-block">${stamp === '' ? '' : `<span class="task-block-time">${escapeHtml(stamp)}</span>`}<div class="task-block-text">${renderMarkdown(String(block.text ?? ''), true)}</div></div>`
+  }).join('')
+  const blockList = overview || collapsed ? '' : `<div class="task-card-blocks">${blocks || '<p class="task-block-empty">还没有块。</p>'}</div>`
   return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}${card.archived ? ' task-card-archived' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" data-position-key="${escapeHtml(card.positionKey)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
-    <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务轮次' : '折叠任务轮次'}">
+    <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务块' : '折叠任务块'}">
       <span class="task-card-stripe" aria-hidden="true"></span>
       <span class="task-status task-status-${status}" aria-hidden="true" title="${statusLabel}"></span>
       <strong class="task-card-title">${escapeHtml(card.taskTitle)}</strong>
-      <span class="task-card-meta" title="${escapeHtml((card.sources ?? []).join(' / '))}">${card.blockCount ?? card.turnCount ?? 0} 块${(card.sourceCount ?? 0) > 1 ? ' · ' + card.sourceCount + ' 个会话' : ''}${time === '' ? '' : ' · 最后 ' + time}</span>
+      <span class="task-card-meta">${card.blockCount ?? 0} 块${time === '' ? '' : ' · 最后 ' + time}</span>
       <svg class="task-card-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="${collapsed ? 'm6 4 4 4-4 4' : 'm4 6 4 4 4-4'}"/></svg>
     </button>
     <button class="node-handle" data-drag-card="${escapeHtml(card.id)}" aria-label="拖动 ${escapeHtml(card.taskTitle)}" title="拖动任务卡"></button>
     ${card.archived === true ? `<button type="button" class="task-card-restore" data-action="restore-task" data-task-id="${escapeHtml(card.taskId)}" title="恢复这个任务">恢复</button>`
-    : state.mapMode !== 'task' ? '' : `<button type="button" class="task-card-archive" data-action="archive-task" data-task-id="${escapeHtml(card.taskId)}" aria-label="归档任务" title="归档这个任务（可在「已归档」里恢复）"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h11v7.5h-11zM2 2.5h12V5H2zM6.5 8h3"/></svg></button>`}
+    : `<button type="button" class="task-card-archive" data-action="archive-task" data-task-id="${escapeHtml(card.taskId)}" aria-label="归档任务" title="归档这个任务（可在「已归档」里恢复）"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h11v7.5h-11zM2 2.5h12V5H2zM6.5 8h3"/></svg></button>`}
+    ${blockList}
   </article>`
 }
 
 function conversationCard(card, graph, overview = false) {
-  if (card.kind === 'task') return taskCard(card)
+  if (card.kind === 'task') return taskCard(card, overview)
   if (!overview) card = hydratedCard(card)
   const selected = card.id === state.selectedCardId ? 'selected' : ''
   const source = card.parentId === null ? 'DSH 会话' : card.turnIndex === 0 ? 'DSH 分支' : '追问'
@@ -1789,19 +1430,13 @@ function conversationCard(card, graph, overview = false) {
   const foldLabel = collapsed ? '展开后续对话' : '折叠后续对话'
   const foldButton = childCount === 0 || card.canContinue === true ? '' : `<button class="graph-fold-button${collapsed ? ' collapsed' : ''}" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${foldLabel}" title="${foldLabel}"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8h9"/>${collapsed ? '<path d="M8 3.5v9"/>' : ''}</svg></button>`
   const branchButton = childCount === 0 || card.canContinue === true || !Number.isInteger(card.answer?.sourceSeq) ? '' : `<button class="graph-branch-button" data-action="open-branch" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" data-seq="${card.answer.sourceSeq}" aria-label="在新对话中分支" title="在新对话中分支"><svg aria-hidden="true" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.0762 1.37207C14.0846 1.37228 14.9021 2.19077 14.9023 3.19922C14.9022 4.20772 14.0847 5.02518 13.0762 5.02539C12.2967 5.02539 11.6325 4.53691 11.3701 3.84961H4.35547C4.79397 4.26458 5.15861 4.7644 5.41699 5.33496L7.10645 9.06738C7.88526 10.7875 9.55104 11.9228 11.4189 12.0371C11.7085 11.4109 12.3411 10.9756 13.0762 10.9756C14.0843 10.9759 14.9023 11.7936 14.9023 12.8018C14.9023 13.81 14.0843 14.6277 13.0762 14.6279C12.2534 14.6279 11.5574 14.0832 11.3291 13.335C8.9868 13.1879 6.89981 11.7612 5.92285 9.60352L4.23242 5.87109C3.67503 4.64033 2.44878 3.84961 1.09766 3.84961V2.54883C1.10665 2.54883 1.11601 2.54975 1.125 2.5498L11.3701 2.54883C11.6326 1.86151 12.2969 1.37207 13.0762 1.37207ZM13.0762 12.2764C12.7858 12.2764 12.5508 12.5114 12.5508 12.8018C12.5508 13.0921 12.7858 13.3281 13.0762 13.3281C13.3664 13.3279 13.6025 13.092 13.6025 12.8018C13.6025 12.5115 13.3664 12.2766 13.0762 12.2764ZM13.0762 2.67285C12.7855 2.67285 12.55 2.90861 12.5498 3.19922C12.5499 3.48987 12.7855 3.72559 13.0762 3.72559C13.3667 3.72538 13.6024 3.48975 13.6025 3.19922C13.6023 2.90874 13.3666 2.67306 13.0762 2.67285Z" fill="currentColor"/></svg></button>`
-  // Keep the canvas slice self-contained: tests render this card without the
-  // grouping helpers, so the marker strip falls back to a local replace (which
-  // cannot tell code from prose). A task member renders only its own block; the
-  // rest of the turn stays on the main-line card.
-  const stripMarkers = typeof stripTaskComments === 'function' ? stripTaskComments
-    : value => String(value ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
-  const answerText = stripMarkers(String(card.taskBody ?? card.answer?.text ?? ''))
-  const bodyless = card.taskBody === undefined && card.answer === null
+  const answerText = String(card.answer?.text ?? '')
+  const bodyless = card.answer === null
   const faceAnswer = overview
     ? `<p class="card-overview-summary">${escapeHtml(answerText.slice(0, 180) || (card.error === null ? '等待助手回复' : '本轮未完成'))}</p>`
     : bodyless ? (card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
       : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), card.answer?.pending !== true)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer?.pending === true ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
-  const question = stripMarkers(String(card.question ?? '')).slice(0, 800)
+  const question = String(card.question ?? '').slice(0, 800)
   return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${card.dimmed ? ' thread-card-dim' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>
     ${continueButton}${foldButton}${branchButton}
@@ -2497,36 +2132,26 @@ function cancelRegionWork() {
   regionDirtyCards.clear()
 }
 
-function ensureCanvasGraph(threads) {
+function ensureCanvasGraph() {
   if (canvasGraphCache?.workspace === state.workspace && canvasGraphCache.revision === canvasGraphRevision
-    && canvasGraphCache.focusedThreadId === state.focusedThreadId && canvasGraphCache.mapMode === state.mapMode
-    && canvasGraphCache.showArchivedTasks === state.showArchivedTasks) return
-  // The task map is a separate projection: only task cards and their blocks,
-  // merged across captain sessions. The conversation map keeps its own graph.
-  const taskMode = state.mapMode === 'task'
-  const allCards = taskMode ? taskMapCards(threads) : conversationCards(threads)
-  // Focusing is a conversation concept; the task map always covers the whole
-  // workspace.
-  const scopedCards = taskMode ? allCards : scopedConversationCards(allCards, threads)
-  const graph = conversationGraphView(scopedCards)
+    && canvasGraphCache.showArchivedTasks === state.showArchivedTasks && canvasGraphCache.tasksSignature === state.tasksSignature) return
+  // The map renders tasks.json only: one card per task, no turn cards.
+  const allCards = taskMapCards()
+  const graph = conversationGraphView(allCards)
   const index = new SynapseCache.RegionIndex(1024, TASK_CARD_WIDTH, CARD_HEIGHT)
   const children = new Map()
-  const byMessage = new Map()
-  const latestByThread = new Map()
-  for (const card of allCards) if (card.kind !== 'task') latestByThread.set(card.dshThreadId, card)
   for (const card of graph.cards) {
     index.set(card)
     if (card.parentId !== null) {
       if (!children.has(card.parentId)) children.set(card.parentId, [])
       children.get(card.parentId).push(card.id)
     }
-    for (const message of [card.questionMessage, card.answer, card.error]) {
-      if (Number.isInteger(message?.sourceSeq)) byMessage.set(`${card.dshThreadId}:${message.sourceSeq}`, card.id)
-    }
   }
-  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, focusedThreadId: state.focusedThreadId, mapMode: state.mapMode, showArchivedTasks: state.showArchivedTasks, graph, index, children, byMessage,
-    allById: new Map(allCards.map(card => [card.id, card])), scopeCardIds: new Set(scopedCards.map(card => card.id)), latestByThread,
-    threadById: new Map(threads.map(thread => [thread.id, thread])) }
+  const threads = state.workspace?.threads ?? []
+  canvasGraphCache = { workspace: state.workspace, revision: canvasGraphRevision, showArchivedTasks: state.showArchivedTasks,
+    tasksSignature: state.tasksSignature, graph, index, children, byMessage: new Map(),
+    allById: new Map(allCards.map(card => [card.id, card])), scopeCardIds: new Set(allCards.map(card => card.id)),
+    latestByThread: new Map(), threadById: new Map(threads.map(thread => [thread.id, thread])) }
   state.canvasCards = graph.cards
   state.canvasCardsById = new Map(graph.cards.map(card => [card.id, card]))
   state.canvasGraph = graph
@@ -2739,17 +2364,6 @@ function syncCanvasDraft() {
   }
 }
 
-function canvasScopeControls(threads) {
-  const focused = state.focusedThreadId !== null
-  const canFocus = threads.some(thread => thread.id === state.activeId)
-  return `<div class="canvas-control-group canvas-scope-controls" role="group" aria-label="地图显示范围"><button type="button" data-action="show-workspace" aria-pressed="${!focused}" ${state.draft !== null ? 'disabled' : ''}>全工作区</button><button type="button" data-action="focus-thread" aria-pressed="${focused}" title="只显示选中会话及其派生分支" ${!canFocus || state.draft !== null ? 'disabled' : ''}>聚焦会话</button></div>`
-}
-
-function mapModeControls() {
-  const task = state.mapMode === 'task'
-  return `<div class="canvas-control-group map-mode-controls" role="group" aria-label="地图模式"><button type="button" data-action="map-mode" data-map-mode="task" aria-pressed="${task}" title="只看任务：跨全部队长会话按任务合并">任务地图</button><button type="button" data-action="map-mode" data-map-mode="session" aria-pressed="${!task}" title="按会话查看全部轮次">会话地图</button></div>`
-}
-
 function archivedTaskControls() {
   return `<button type="button" class="archived-task-toggle" data-action="toggle-archived-tasks" aria-pressed="${state.showArchivedTasks}" title="显示已归档的任务，点开后可恢复">${state.showArchivedTasks ? '隐藏已归档' : '已归档'}</button>`
 }
@@ -2770,43 +2384,8 @@ function canvasBottomControls() {
   </div>`
 }
 
-/**
- * Group layer: background bands for guessed topics plus the vertical guide that
- * ties a task card's stripe to its turn cards. Display only, never interactive.
- */
-function conversationGroupLayer(cards) {
-  const parts = []
-  // 2026-12-05：每条任务左侧那条 2px 竖引导线已去掉 —— 用户看到的是「一条莫名其妙的蓝线」，
-  // 而卡片本身已经缩进 32px 表达从属关系，不需要再画线。
-  const bands = new Map()
-  const threadCards = new Map()
-  for (const card of cards) {
-    threadCards.set(card.dshThreadId, (threadCards.get(card.dshThreadId) ?? 0) + 1)
-    if (card.topicGuessed !== true) continue
-    const key = card.dshThreadId + ':topic:' + card.topicIndex
-    if (!bands.has(key)) bands.set(key, [])
-    bands.get(key).push(card)
-  }
-  for (const band of bands.values()) {
-    if ((threadCards.get(band[0].dshThreadId) ?? 0) < 2) continue
-    const left = Math.min(...band.map(card => card.position.x))
-    const top = Math.min(...band.map(card => card.position.y))
-    const bottom = Math.max(...band.map(card => card.position.y + CARD_HEIGHT))
-    const title = band[0].topicTitle ?? '≈ 未命名话题'
-    parts.push(`<div class="topic-band" style="left:${left - 26}px;top:${top - 34}px;width:${CARD_WIDTH + 52}px;height:${bottom - top + 44}px"><span class="topic-band-label" style="background:${GUESS_COLOR}"></span><span class="topic-band-title">${escapeHtml(title)}</span><span class="topic-band-meta">${band.length} 轮</span></div>`)
-  }
-  return parts.join('')
-}
-
 function renderCanvas() {
-  const threads = visibleThreads(state.workspace?.threads ?? [])
-  if (threads.length === 0 && state.draft?.kind !== 'new') {
-    clearViewCaches()
-    state.inspectorCardId = null
-    state.inspectorOpening = false
-    return `<section class="empty-canvas"><strong>当前工作目录还没有 DSH 对话。</strong><p>点击新会话，在画布中输入第一条消息。</p><div><button class="primary" type="button" data-action="create-session">新建会话</button></div></section>`
-  }
-  ensureCanvasGraph(threads)
+  ensureCanvasGraph()
   const cards = state.canvasCards
   if (state.inspectorCardId !== null && !canvasGraphCache.scopeCardIds.has(state.inspectorCardId)) {
     state.inspectorCardId = null
@@ -2820,13 +2399,10 @@ function renderCanvas() {
     state.canvasNeedsCenter = true
   }
   const inspector = state.inspectorCardId === null ? '' : renderCardInspector(canvasGraphCache.allById.get(state.inspectorCardId))
-  const focusedThread = threads.find(thread => thread.id === state.focusedThreadId)
-  const focusLabel = focusedThread === undefined ? '' : `<div class="canvas-focus-label" title="${escapeHtml(threadListTitle(focusedThread))}"><strong>聚焦：${escapeHtml(threadListTitle(focusedThread))}</strong><span>含派生分支</span></div>`
-  const focusEmpty = focusedThread !== undefined && cards.length === 0 ? '<div class="canvas-focus-empty">该会话及其分支还没有可显示的对话。</div>' : ''
-  const taskEmpty = state.mapMode === 'task' && cards.length === 0 ? '<div class="canvas-focus-empty">还没有可显示的任务。在汇报里用 &lt;!--task:id--&gt; 包住内容后，这里会按任务汇总全部队长会话；已归档的任务可以从上方「已归档」里找回。</div>' : ''
-  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${mapModeControls()}${state.mapMode === 'task' ? archivedTaskControls() : canvasScopeControls(threads)}
+  const taskEmpty = cards.length === 0 ? '<div class="canvas-focus-empty">还没有任务。把任务写进 ~/.dsh/synapse/tasks.json 后，这里会按文件内容显示；已归档的任务可以从上方「已归档」里找回。</div>' : ''
+  const canvasTopControls = `<div class="canvas-controls canvas-top-controls" data-morph-key="canvas-top-controls">${archivedTaskControls()}
     <button type="button" class="canvas-more-button" data-morph-key="canvas-more-menu" data-canvas-menu="more" title="更多画布操作" aria-label="更多画布操作" aria-haspopup="menu" aria-controls="synapse-canvas-more-menu" aria-expanded="${activeCanvasMenu?.kind === 'more'}"><svg aria-hidden="true" viewBox="0 0 16 16"><circle cx="3" cy="8" r=".8"/><circle cx="8" cy="8" r=".8"/><circle cx="13" cy="8" r=".8"/></svg></button></div>`
-  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="${state.mapMode === 'task' ? '任务地图' : '会话地图'}，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="group-layer" data-morph-key="groups:${escapeHtml(state.workspace?.id ?? '')}" aria-hidden="true">${conversationGroupLayer(cards)}</div><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${focusLabel}${focusEmpty}${taskEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
+  return `<section class="canvas-view" data-morph-key="canvas">${canvasTopControls}<div class="canvas-viewport" tabindex="0" role="region" aria-label="任务地图，按问号查看快捷键"><div class="canvas-content" style="transform:translate(${state.canvasCamera.x}px, ${state.canvasCamera.y}px) scale(${state.zoom})"><svg class="connectors" data-morph-key="links:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></svg><div class="cards-layer" data-morph-key="cards:${escapeHtml(state.workspace?.id ?? '')}" data-region-layer></div></div></div>${taskEmpty}<div class="region-status" role="status" hidden><i aria-hidden="true"></i><span></span><button type="button" data-action="retry-bodies" hidden>重试</button></div>${canvasBottomControls()}${inspector}</section>`
 }
 
 function isProcessMessage(message) {
@@ -4005,20 +3581,6 @@ app.addEventListener('click', async event => {
   }
   const thread = state.workspace?.threads.find(item => item.id === button.dataset.thread)
   try {
-    if (button.dataset.action === 'map-mode' && button.dataset.mapMode !== undefined) {
-      const next = button.dataset.mapMode === 'session' ? 'session' : 'task'
-      if (next !== state.mapMode) {
-        state.mapMode = next
-        state.selectedCardId = null
-        state.inspectorCardId = null
-        state.inspectorOpening = false
-        state.focusedThreadId = null
-        state.canvasViewInitialized = false
-        invalidateCanvasGraph()
-        render()
-      }
-      return
-    }
     if (button.dataset.action === 'toggle-archived-tasks') {
       state.showArchivedTasks = !state.showArchivedTasks
       invalidateCanvasGraph()
@@ -4076,8 +3638,6 @@ app.addEventListener('click', async event => {
       state.inspectorCardId = null
       state.inspectorOpening = false
       state.error = ''
-      if (state.focusedThreadId !== null) setCanvasFocus(thread.id)
-      else if (state.workspace !== null) revealConversationThread(conversationCards(state.workspace.threads), thread.id)
       render()
       // The state switch is instant, so the map has to show it: without this the
       // camera stayed on the previous conversation's cards (often thousands of
@@ -4098,16 +3658,6 @@ app.addEventListener('click', async event => {
     if (button.dataset.action === 'toggle-card-children' && button.dataset.card !== undefined) {
       const cardId = button.dataset.card
       const collapsing = !state.collapsedCardIds.has(cardId)
-      if (collapsing && state.workspace !== null) {
-        const allCards = conversationCards(state.workspace.threads)
-        const nextCollapsed = new Set(state.collapsedCardIds).add(cardId)
-        const visibleCards = conversationGraphView(scopedConversationCards(allCards, visibleThreads(state.workspace.threads)), nextCollapsed).cards
-        const visibleIds = new Set(visibleCards.map(card => card.id))
-        const draftParentId = draftPlacement(allCards)?.parent.id
-        if (draftParentId !== undefined && !visibleIds.has(draftParentId)) return setError('请先完成或取消正在编辑的追问或分支')
-        // The active session may be hidden too; only an unfinished draft
-        // requires its source card to remain visible.
-      }
       collapsing ? state.collapsedCardIds.add(cardId) : state.collapsedCardIds.delete(cardId)
       persistCollapsedCards()
       // Keep the viewport exactly where it is: folding is about hiding a
@@ -4127,11 +3677,6 @@ app.addEventListener('click', async event => {
     if (button.dataset.action === 'toggle-message' && button.dataset.message !== undefined) { state.expandedMessageIds.has(button.dataset.message) ? state.expandedMessageIds.delete(button.dataset.message) : state.expandedMessageIds.add(button.dataset.message); renderPreservingDetailScroll() }
     if (button.dataset.action === 'open-dsh' && thread?.dshSessionId !== null) post('synapse:open-session', { sessionId: thread.dshSessionId, seq: Number.isInteger(Number(button.dataset.seq)) ? Number(button.dataset.seq) : undefined })
     if (button.dataset.action === 'archive-thread' && thread !== undefined) await archiveThread(thread)
-    if (button.dataset.action === 'focus-thread' || button.dataset.action === 'show-workspace') {
-      if (state.draft !== null) return setError('请先完成或取消正在编辑的追问或分支')
-      if (button.dataset.action === 'focus-thread' && state.focusedThreadId !== null) return
-      if (setCanvasFocus(button.dataset.action === 'show-workspace' ? null : state.activeId)) render()
-    }
     if (button.dataset.action === 'dismiss-error') { state.error = ''; render() }
   } catch (error) { setError(error) }
 })
@@ -4243,10 +3788,6 @@ window.addEventListener('message', event => {
         state.inspectorCardId = null
         state.inspectorOpening = false
       }
-      if (state.focusedThreadId !== null) {
-        const scope = conversationThreadScope(visibleThreads(state.workspace?.threads ?? []), state.focusedThreadId)
-        if (!preserveCanvasCamera && state.draft === null && !scope.has(thread.id)) setCanvasFocus(thread.id)
-      } else if (state.workspace !== null) revealConversationThread(conversationCards(state.workspace.threads), thread.id)
     }
     if (previousId !== data.session?.id) {
       // A real session switch: re-center on the new session's latest turn,
@@ -4383,5 +3924,8 @@ async function pollProjection() {
   } finally { polling = false }
 }
 void pollProjection().then(queueFirstUseSupportPrompt)
+void loadTasks().catch(() => {})
 window.setInterval(() => { void pollProjection() }, 1_000)
+// tasks.json is re-read every second; the host replies from its mtime cache.
+window.setInterval(() => { if (state.mapVisible && !document.hidden) void loadTasks().catch(() => {}) }, 1_000)
 window.addEventListener('resize', () => syncCanvasViewport({ immediate: true }))

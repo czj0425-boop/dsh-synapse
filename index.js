@@ -1184,6 +1184,56 @@ export function apply(ctx, config) {
     ? config.sessionsDir
     : join(dirname(dirname(config?.dataFile ?? '')), 'sessions')
   const sessionLog = new SessionLogReader(sessionsDirectory)
+  // Task cards are authored in one JSON file beside the workspace store; the map
+  // only renders it. Read by mtime, so an edit shows up without a host restart.
+  const tasksFile = typeof config?.tasksFile === 'string' && config.tasksFile !== ''
+    ? config.tasksFile
+    : join(dirname(config?.dataFile ?? ''), 'tasks.json')
+  const normalizeTasks = value => {
+    if (!Array.isArray(value?.tasks)) return []
+    return value.tasks
+      .filter(task => task !== null && typeof task === 'object' && typeof task.id === 'string' && task.id !== '')
+      .map(task => ({
+        id: task.id,
+        title: typeof task.title === 'string' && task.title !== '' ? task.title : task.id,
+        status: task.status === 'done' || task.status === 'stuck' ? task.status : 'doing',
+        updatedAt: typeof task.updatedAt === 'string' ? task.updatedAt : '',
+        blocks: (Array.isArray(task.blocks) ? task.blocks : [])
+          .filter(block => block !== null && typeof block === 'object' && typeof block.text === 'string')
+          .map(block => ({
+            at: typeof block.at === 'string' ? block.at : '',
+            text: block.text,
+            source: typeof block.source === 'string' ? block.source : '',
+          })),
+      }))
+  }
+  let tasksCache = { key: null, tasks: [], warned: false }
+  const readTasks = async () => {
+    let info
+    try { info = await stat(tasksFile) } catch (error) {
+      if (error?.code !== 'ENOENT' && !tasksCache.warned) {
+        tasksCache = { key: null, tasks: [], warned: true }
+        ctx.logger.warn(new Error(`synapse: cannot read ${tasksFile}: ${error.message}`))
+      } else if (error?.code === 'ENOENT') tasksCache = { key: null, tasks: [], warned: false }
+      return []
+    }
+    const key = `${info.mtimeMs}:${info.size}`
+    if (tasksCache.key === key) return tasksCache.tasks
+    let tasks = []
+    let warned = tasksCache.warned
+    try {
+      tasks = normalizeTasks(JSON.parse(await readFile(tasksFile, 'utf8')))
+      warned = false
+    } catch (error) {
+      // Warn once per broken file, not once per poll; the map shows empty.
+      if (!warned) {
+        warned = true
+        ctx.logger.warn(new Error(`synapse: cannot read ${tasksFile}: ${error.message}`))
+      }
+    }
+    tasksCache = { key, tasks, warned }
+    return tasks
+  }
   const autoProjection = config?.autoProjection !== false
   const projectionWorkspaceTitle = typeof config?.projectionWorkspaceTitle === 'string' && config.projectionWorkspaceTitle.trim() !== ''
     ? config.projectionWorkspaceTitle.trim().slice(0, MAX_TITLE_LENGTH)
@@ -1270,6 +1320,7 @@ export function apply(ctx, config) {
       if (!trustedHosts.has(hostname)) return sendJson(res, 403, { error: '不被信任的 Host' })
       const path = new URL(req.url ?? '/', 'http://dsh.local').pathname
       if (path === '/synapse/api/info' && req.method === 'GET') return sendJson(res, 200, PLUGIN_INFO)
+      if (path === '/synapse/api/tasks' && req.method === 'GET') return sendJson(res, 200, { tasks: await readTasks() })
       if (path === '/synapse/api/reset' && req.method === 'POST') return sendJson(res, 200, await store.clearLegacy(ctx.sessions.list()))
       if (path === '/synapse/api/workspaces') {
         if (req.method === 'GET') return sendJson(res, 200, { workspaces: await store.list() })
