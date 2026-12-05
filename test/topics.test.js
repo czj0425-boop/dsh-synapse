@@ -142,3 +142,50 @@ test('the guessed fallback is off by default, and the splitter itself still work
   assert.equal(manual[1].topicIndex, 1)
   assert.ok(manual[1].topicTitle.startsWith('≈ '))
 })
+
+test('a truncated message that only kept the opener still attributes its tail', () => {
+  const { context, warnings } = harness()
+  const truncated = '<!--task:synapse-map-->\n' + '任务汇报内容'.repeat(50)
+  const cards = context.conversationCards([thread([
+    turn('汇报一下', 1, '2026-12-05T10:00:00Z'),
+    turn(truncated, 2, '2026-12-05T10:01:00Z', 'assistant'),
+  ])])
+  const task = cards.find(card => card.kind === 'task')
+  assert.ok(task, 'an opener without its closer must still create the task card')
+  assert.equal(task.taskId, 'synapse-map')
+  assert.ok(warnings.some(line => line.includes('synapse-map')), 'the missing closer is still reported')
+  const member = cards.find(card => card.taskId === 'synapse-map' && card.kind !== 'task')
+  assert.ok(member.taskBody.startsWith('任务汇报内容'), 'the tail after the opener is the block body')
+})
+
+test('a dragged member and task card keep their saved position across rebuilds', () => {
+  const { context } = harness()
+  const messages = [
+    turn('<!--task:task-1-->A 的正文<!--/task:task-1-->', 1, '2026-12-05T10:00:00Z'),
+  ]
+  const first = context.conversationCards([thread(messages)])
+  const member = first.find(card => card.taskId === 'task-1' && card.kind !== 'task')
+  const task = first.find(card => card.kind === 'task')
+  context.state.cardPositions.set(member.id, { x: 900, y: 700 })
+  context.state.cardPositions.set(task.positionKey, { x: 950, y: 600 })
+
+  const again = context.conversationCards([thread(messages)])
+  const restoredMember = again.find(card => card.id === member.id)
+  const restoredTask = again.find(card => card.kind === 'task')
+  assert.deepEqual({ ...restoredMember.position }, { x: 900, y: 700 })
+  assert.equal(restoredMember.positionLocked, true)
+  assert.deepEqual({ ...restoredTask.position }, { x: 950, y: 600 })
+  assert.equal(restoredTask.positionLocked, true)
+})
+
+test('a block written in an intermediate assistant message still joins its task', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('汇报一下', 1, '2026-12-05T10:00:00Z'),
+    turn('开场白 <!--task:task-3-->中间消息里的块<!--/task:task-3-->', 2, '2026-12-05T10:01:00Z', 'assistant'),
+    turn('最后一句话', 3, '2026-12-05T10:02:00Z', 'assistant'),
+  ])])
+  const member = cards.find(card => card.taskId === 'task-3' && card.kind !== 'task')
+  assert.ok(member, 'the task card must exist even when the block is not the final answer')
+  assert.equal(member.taskBody, '中间消息里的块')
+})

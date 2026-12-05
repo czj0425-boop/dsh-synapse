@@ -965,7 +965,7 @@ function placeConversationCards(cards) {
     // Task cards are containers: they keep their lane slot and never take part
     // in the collision pass, so grouping cannot shove unrelated cards around.
     if (card.kind === 'task') {
-      card.position = { x: Math.round(card.naturalPosition.x), y: Math.max(82, Math.round(card.naturalPosition.y)) }
+      if (!card.positionLocked) card.position = { x: Math.round(card.naturalPosition.x), y: Math.max(82, Math.round(card.naturalPosition.y)) }
       continue
     }
     const position = saved.get(card.id)
@@ -1257,12 +1257,47 @@ function firstLine(text) {
   return String(text ?? '').split(/\r?\n/).map(line => line.trim()).find(line => line !== '')?.slice(0, 120) ?? ''
 }
 
+// Split cards (task / member / main) are rebuilt on every graph revision, so a
+// drag only survives if the saved coordinate is re-applied here. Before the
+// split existed every visible card was a real turn card and conversationCards
+// already did this lookup; synthesized cards used to inherit positionLocked
+// without a saved entry, which made a drop look like it never happened.
+function restoreCardPosition(card, legacy = null) {
+  const saved = state.cardPositions?.get(card.id) ?? state.cardPositions?.get(card.positionKey)
+    ?? (legacy === null ? undefined : state.cardPositions?.get(legacy.id) ?? state.cardPositions?.get(legacy.positionKey))
+  if (saved === undefined) {
+    card.positionLocked = false
+    return card
+  }
+  card.position = { x: saved.x, y: saved.y }
+  card.positionLocked = true
+  return card
+}
+
 function turnBlockParts(card) {
   const question = taskBlocks(card.question ?? '')
   const answer = taskBlocks(card.answer?.text ?? '')
+  const blocks = new Map()
   const ids = []
-  for (const entry of [...question.entries, ...answer.entries]) if (!ids.includes(entry.id)) ids.push(entry.id)
-  return { question, answer, ids }
+  const scan = parsed => {
+    for (const entry of parsed.entries) {
+      if (!blocks.has(entry.id)) { blocks.set(entry.id, []); ids.push(entry.id) }
+      blocks.get(entry.id).push(entry.text)
+    }
+  }
+  scan(question)
+  scan(answer)
+  // A turn folds several assistant messages, but only the last one becomes the
+  // card body. A block written in an intermediate message still belongs to the
+  // task, so scan the whole turn; the body is assembled from those blocks.
+  if (Array.isArray(card.turnMessages)) {
+    for (const message of card.turnMessages) {
+      if (message === card.questionMessage || message === card.answer) continue
+      if (typeof message?.text !== 'string') continue
+      scan(taskBlocks(message.text))
+    }
+  }
+  return { question, answer, ids, blocks }
 }
 
 function taskColor(id) {
@@ -1371,17 +1406,21 @@ function applyThreadTaskGroups(cardsByThread, { guess = TOPIC_GUESS_FALLBACK } =
           question: part.question.main || stripTaskComments(card.question ?? '').trim() || '（主线）',
           answer: card.answer === null || card.answer === undefined ? null : { ...card.answer, text: part.answer.main },
           naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
+        restoreCardPosition(mainCard, card)
         ordered.push({ card: mainCard, taskId: null, origin: card })
         mainCards.push(mainCard)
       }
       for (const id of part.ids) {
-        const questionBlocks = part.question.entries.filter(entry => entry.id === id).map(entry => entry.text).filter(Boolean)
-        const answerBlocks = part.answer.entries.filter(entry => entry.id === id).map(entry => entry.text).filter(Boolean)
+        // Blocks are collected from every message of the turn, so a report
+        // written in an intermediate assistant message is not lost to the cap.
+        const blockTexts = part.blocks.get(id) ?? []
+        const bodyTexts = blockTexts.filter(Boolean)
         const member = { ...card, id: card.id + ':task:' + id, positionKey: card.positionKey + ':task:' + id,
-          taskId: id, blockCount: questionBlocks.length + answerBlocks.length,
-          taskBody: [...questionBlocks, ...answerBlocks].join('\n\n'),
-          question: firstLine(questionBlocks[0] ?? answerBlocks[0]) || stripTaskComments(card.question ?? '').trim() || id,
+          taskId: id, blockCount: blockTexts.length,
+          taskBody: bodyTexts.join('\n\n'),
+          question: firstLine(bodyTexts[0]) || stripTaskComments(card.question ?? '').trim() || id,
           naturalPosition: { ...card.naturalPosition }, position: { ...card.position } }
+        restoreCardPosition(member)
         ordered.push({ card: member, taskId: id, origin: card })
         memberCards.push(member)
       }
@@ -1416,6 +1455,7 @@ function applyThreadTaskGroups(cardsByThread, { guess = TOPIC_GUESS_FALLBACK } =
         position: { x: 86, y: 82 },
         positionLocked: false,
       }
+      restoreCardPosition(card)
       group.card = card
       results.cards.push(card)
     }
@@ -1596,7 +1636,7 @@ function taskCard(card) {
   const statusLabel = status === 'active' ? '进行中' : status === 'stuck' ? '卡住' : '已完成'
   const lastAt = Date.parse(card.lastAt)
   const time = Number.isFinite(lastAt) ? new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
-  return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
+  return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" data-position-key="${escapeHtml(card.positionKey)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
     <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务轮次' : '折叠任务轮次'}">
       <span class="task-card-stripe" aria-hidden="true"></span>
       <span class="task-status task-status-${status}" aria-hidden="true" title="${statusLabel}"></span>
@@ -1604,6 +1644,7 @@ function taskCard(card) {
       <span class="task-card-meta">${card.blockCount ?? card.turnCount ?? 0} 块${time === '' ? '' : ' · 最后 ' + time}</span>
       <svg class="task-card-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="${collapsed ? 'm6 4 4 4-4 4' : 'm4 6 4 4 4-4'}"/></svg>
     </button>
+    <button class="node-handle" data-drag-card="${escapeHtml(card.id)}" aria-label="拖动 ${escapeHtml(card.taskTitle)}" title="拖动任务卡"></button>
   </article>`
 }
 
