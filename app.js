@@ -1677,7 +1677,6 @@ function taskCard(card) {
   const time = Number.isFinite(lastAt) ? new Date(lastAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : ''
   return `<article class="thread-card task-card${collapsed ? ' collapsed' : ''}" data-card-id="${escapeHtml(card.id)}" data-thread="${card.dshThreadId}" data-task-id="${escapeHtml(card.taskId)}" data-position-key="${escapeHtml(card.positionKey)}" style="left:${card.position.x}px;top:${card.position.y}px;--task-color:${taskColor(card.taskId)}">
     <button type="button" class="task-card-row" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? '展开任务轮次' : '折叠任务轮次'}">
-      <span class="task-card-stripe" aria-hidden="true"></span>
       <span class="task-status task-status-${status}" aria-hidden="true" title="${statusLabel}"></span>
       <strong class="task-card-title">${escapeHtml(card.taskTitle)}</strong>
       <span class="task-card-meta">${card.blockCount ?? card.turnCount ?? 0} 块${time === '' ? '' : ' · 最后 ' + time}</span>

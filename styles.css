@@ -722,7 +722,6 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
 .task-card-row { display: flex; width: 100%; height: 100%; align-items: center; gap: 8px; overflow: hidden; border: 0; border-radius: 8px; background: none; padding: 0 12px 0 0; color: inherit; font: inherit; text-align: left; cursor: pointer; }
 .task-card-row:hover { background: rgba(148,163,184,.06); }
 .task-card .node-handle { z-index: 2; }
-.task-card-stripe { align-self: stretch; width: 6px; flex: none; background: var(--task-color); }
 .task-status { width: 8px; height: 8px; flex: none; margin-left: 6px; border-radius: 50%; }
 .task-status-active { background: #22c55e; }
 .task-status-done { background: #c3cad4; }
