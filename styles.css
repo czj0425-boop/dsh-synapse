@@ -712,7 +712,6 @@ button.primary:hover { border-color: #000; background: #000; color: #fff; }
    card's own lane, its turns are indented under the colour stripe, and turns
    that belong to no task are dimmed so the grouped branches stand out. */
 .group-layer { position: absolute; inset: 0; pointer-events: none; }
-.task-guide { position: absolute; width: 2px; border-radius: 1px; opacity: .55; }
 .topic-band { position: absolute; border: 1px dashed #d5dbe3; border-radius: 12px; background: rgba(148,163,184,.05); }
 .topic-band-label { position: absolute; top: -1px; left: 14px; width: 6px; height: 6px; transform: translateY(-50%); border-radius: 50%; }
 .topic-band-title { position: absolute; top: -19px; left: 26px; max-width: 250px; overflow: hidden; color: #6b7280; font-size: 11px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }

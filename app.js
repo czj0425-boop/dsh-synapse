@@ -2673,14 +2673,8 @@ function canvasBottomControls() {
  */
 function conversationGroupLayer(cards) {
   const parts = []
-  for (const task of cards) {
-    if (task.kind !== 'task' || state.collapsedCardIds.has(task.id)) continue
-    const members = cards.filter(card => card.parentId === task.id)
-    if (members.length === 0) continue
-    const bottom = Math.max(...members.map(card => card.position.y + CARD_HEIGHT))
-    const height = Math.max(0, bottom - task.position.y - TASK_CARD_HEIGHT)
-    parts.push(`<div class="task-guide" style="left:${task.position.x + 3}px;top:${task.position.y + TASK_CARD_HEIGHT}px;height:${height}px;background:${taskColor(task.taskId)}"></div>`)
-  }
+  // 2026-12-05：每条任务左侧那条 2px 竖引导线已去掉 —— 用户看到的是「一条莫名其妙的蓝线」，
+  // 而卡片本身已经缩进 32px 表达从属关系，不需要再画线。
   const bands = new Map()
   const threadCards = new Map()
   for (const card of cards) {
