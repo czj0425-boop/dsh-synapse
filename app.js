@@ -1204,10 +1204,47 @@ const TOPIC_REPEAT_RATIO = .3
 const TOPIC_GUESS_FALLBACK = false
 const warnedUnclosed = new Set()
 
+// Fenced code and inline code are examples, not reports: a marker written
+// inside them never opens a task block. An unclosed fence runs to the end of
+// the message, matching what the markdown renderer shows.
+const FENCE_LINE_PATTERN = /^ {0,3}(`{3,}|~{3,})/
+function codeRanges(text) {
+  const source = String(text ?? '')
+  const ranges = []
+  let offset = 0
+  let open = null
+  for (const line of source.split('\n')) {
+    const end = offset + line.length
+    const match = FENCE_LINE_PATTERN.exec(line)
+    if (open === null) {
+      if (match !== null) open = { marker: match[1], start: offset }
+    } else if (match !== null && match[1][0] === open.marker[0] && match[1].length >= open.marker.length && line.trim() === match[1]) {
+      ranges.push([open.start, end])
+      open = null
+    }
+    offset = end + 1
+  }
+  if (open !== null) ranges.push([open.start, source.length])
+  for (const span of source.matchAll(/(`+)([^`\n]*?)\1/g)) {
+    const start = span.index
+    const stop = start + span[0].length
+    if (ranges.some(([from, to]) => start < to && stop > from)) continue
+    ranges.push([start, stop])
+  }
+  return ranges
+}
+
+function inCodeRanges(ranges, index) {
+  return ranges.some(([start, end]) => index >= start && index < end)
+}
+
 // HTML comments never render; strip them from any text the canvas shows or
-// quotes, so a card body never carries the marker itself.
+// quotes, so a card body never carries the marker itself. Markers inside code
+// are left alone: they are examples the author wants to see.
 function stripTaskComments(text) {
-  return String(text ?? '').replace(TASK_COMMENT_PATTERN, '')
+  const source = String(text ?? '')
+  const ranges = codeRanges(source)
+  return source.replace(TASK_COMMENT_PATTERN, (match, offset) => inCodeRanges(ranges, offset) ? match : '')
 }
 
 function warnUnclosedTask(id, text) {
@@ -1229,7 +1266,9 @@ function taskBlocks(text) {
   const main = []
   let cursor = 0
   let open = null
+  const code = codeRanges(source)
   for (const match of source.matchAll(TASK_BLOCK_PATTERN)) {
+    if (inCodeRanges(code, match.index)) continue
     const closing = match[1] === '/'
     const id = match[2].trim()
     if (open === null) {
@@ -1662,16 +1701,18 @@ function conversationCard(card, graph, overview = false) {
   const foldButton = childCount === 0 || card.canContinue === true ? '' : `<button class="graph-fold-button${collapsed ? ' collapsed' : ''}" data-action="toggle-card-children" data-card="${escapeHtml(card.id)}" aria-expanded="${collapsed ? 'false' : 'true'}" aria-label="${foldLabel}" title="${foldLabel}"><svg aria-hidden="true" viewBox="0 0 16 16"><path d="M3.5 8h9"/>${collapsed ? '<path d="M8 3.5v9"/>' : ''}</svg></button>`
   const branchButton = childCount === 0 || card.canContinue === true || !Number.isInteger(card.answer?.sourceSeq) ? '' : `<button class="graph-branch-button" data-action="open-branch" data-thread="${card.dshThreadId}" data-card="${escapeHtml(card.id)}" data-seq="${card.answer.sourceSeq}" aria-label="在新对话中分支" title="在新对话中分支"><svg aria-hidden="true" viewBox="0 0 16 16"><path fill-rule="evenodd" clip-rule="evenodd" d="M13.0762 1.37207C14.0846 1.37228 14.9021 2.19077 14.9023 3.19922C14.9022 4.20772 14.0847 5.02518 13.0762 5.02539C12.2967 5.02539 11.6325 4.53691 11.3701 3.84961H4.35547C4.79397 4.26458 5.15861 4.7644 5.41699 5.33496L7.10645 9.06738C7.88526 10.7875 9.55104 11.9228 11.4189 12.0371C11.7085 11.4109 12.3411 10.9756 13.0762 10.9756C14.0843 10.9759 14.9023 11.7936 14.9023 12.8018C14.9023 13.81 14.0843 14.6277 13.0762 14.6279C12.2534 14.6279 11.5574 14.0832 11.3291 13.335C8.9868 13.1879 6.89981 11.7612 5.92285 9.60352L4.23242 5.87109C3.67503 4.64033 2.44878 3.84961 1.09766 3.84961V2.54883C1.10665 2.54883 1.11601 2.54975 1.125 2.5498L11.3701 2.54883C11.6326 1.86151 12.2969 1.37207 13.0762 1.37207ZM13.0762 12.2764C12.7858 12.2764 12.5508 12.5114 12.5508 12.8018C12.5508 13.0921 12.7858 13.3281 13.0762 13.3281C13.3664 13.3279 13.6025 13.092 13.6025 12.8018C13.6025 12.5115 13.3664 12.2766 13.0762 12.2764ZM13.0762 2.67285C12.7855 2.67285 12.55 2.90861 12.5498 3.19922C12.5499 3.48987 12.7855 3.72559 13.0762 3.72559C13.3667 3.72538 13.6024 3.48975 13.6025 3.19922C13.6023 2.90874 13.3666 2.67306 13.0762 2.67285Z" fill="currentColor"/></svg></button>`
   // Keep the canvas slice self-contained: tests render this card without the
-  // grouping helpers, so the marker strip is local rather than a helper call.
-  // A task member renders only its own block; the rest of the turn stays on the
-  // main-line card, so two tasks in one message never share a body.
-  const answerText = String(card.taskBody ?? card.answer?.text ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
+  // grouping helpers, so the marker strip falls back to a local replace (which
+  // cannot tell code from prose). A task member renders only its own block; the
+  // rest of the turn stays on the main-line card.
+  const stripMarkers = typeof stripTaskComments === 'function' ? stripTaskComments
+    : value => String(value ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '')
+  const answerText = stripMarkers(String(card.taskBody ?? card.answer?.text ?? ''))
   const bodyless = card.taskBody === undefined && card.answer === null
   const faceAnswer = overview
     ? `<p class="card-overview-summary">${escapeHtml(answerText.slice(0, 180) || (card.error === null ? '等待助手回复' : '本轮未完成'))}</p>`
     : bodyless ? (card.error === null ? '<p class="thread-answer-empty">等待助手回复</p>' : '')
       : `${renderMarkdown(answerText.slice(0, MAP_FACE_TEXT), card.answer?.pending !== true)}${answerText.length > MAP_FACE_TEXT ? '<p class="card-face-notice">点击卡片查看完整回答</p>' : ''}${card.answer?.pending === true ? '<p class="thread-answer-pending">正在回复</p>' : ''}`
-  const question = String(card.question ?? '').replace(/<!--\s*\/?task:[^>]*?-->/g, '').slice(0, 800)
+  const question = stripMarkers(String(card.question ?? '')).slice(0, 800)
   return `<article class="thread-card ${selected}${overview ? ' card-overview' : ''}${card.dimmed ? ' thread-card-dim' : ''}" data-card-id="${escapeHtml(card.id)}" data-position-key="${escapeHtml(card.positionKey)}" data-thread="${card.dshThreadId}" style="left:${card.position.x}px;top:${card.position.y}px;--thread-color:#3478f6">
     <button class="node-handle" data-drag-card="${card.id}" aria-label="拖动 ${escapeHtml(question)}" title="拖动卡片"></button>
     ${continueButton}${foldButton}${branchButton}

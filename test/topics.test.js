@@ -189,3 +189,35 @@ test('a block written in an intermediate assistant message still joins its task'
   assert.ok(member, 'the task card must exist even when the block is not the final answer')
   assert.equal(member.taskBody, '中间消息里的块')
 })
+
+test('markers inside fenced or inline code never open a task block', () => {
+  const { context } = harness()
+  const fenced = '示例：\n\`\`\`\n<!--task:task-9-->\n示例内容\n<!--/task:task-9-->\n\`\`\`\n结束'
+  const cards = context.conversationCards([thread([
+    turn('看这个示例 \`<!--task:task-inline-->\`', 1, '2026-12-05T10:00:00Z'),
+    turn(fenced, 2, '2026-12-05T10:01:00Z', 'assistant'),
+  ])])
+  assert.equal(cards.some(card => card.kind === 'task'), false)
+  // The example stays visible: only real markers are stripped from a body.
+  assert.ok(context.stripTaskComments(fenced).includes('<!--task:task-9-->'))
+})
+
+test('an unclosed fence swallows every marker up to the end of the message', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('示例开始：\n\`\`\`json\n<!--task:task-8-->\n{"示例": true}', 1, '2026-12-05T10:00:00Z'),
+  ])])
+  assert.equal(cards.some(card => card.kind === 'task'), false)
+})
+
+test('a real block right after a fence is still collected', () => {
+  const { context } = harness()
+  const cards = context.conversationCards([thread([
+    turn('看格式', 1, '2026-12-05T10:00:00Z'),
+    turn('示例：\n\`\`\`\n<!--task:wrong-id-->\n<!--/task:wrong-id-->\n\`\`\`\n<!--task:right-id-->\n真的汇报\n<!--/task:right-id-->', 2, '2026-12-05T10:01:00Z', 'assistant'),
+  ])])
+  const tasks = cards.filter(card => card.kind === 'task')
+  assert.equal(tasks.length, 1)
+  assert.equal(tasks[0].taskId, 'right-id')
+  assert.equal(cards.find(card => card.taskId === 'right-id' && card.kind !== 'task').taskBody, '真的汇报')
+})
