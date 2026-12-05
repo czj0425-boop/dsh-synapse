@@ -93,6 +93,7 @@ const savedCollapsedCards = (() => {
 const CARD_WIDTH = 310
 const CARD_HEIGHT = 276
 const CARD_GAP_Y = 42
+const CARD_GAP_X_V = 60
 const CAMERA_INSET_X = 56
 const CAMERA_INSET_Y = 56
 // Fixed world-space margins do not expand to most of the map at 20% zoom.
@@ -863,27 +864,27 @@ function firstAvailableCardPosition(position, occupied) {
   while (true) {
     const collisions = occupied.filter(other => overlapsCard(candidate, other))
     if (collisions.length === 0) return candidate
-    candidate.y = Math.max(...collisions.map(other => other.y + CARD_HEIGHT + CARD_GAP_Y))
+    candidate.x = Math.max(...collisions.map(other => other.x + CARD_WIDTH + CARD_GAP_X_V))
   }
 }
 
 function connectorPath(fromPosition, toPosition) {
-  const fromX = fromPosition.x + CARD_WIDTH
-  const fromY = fromPosition.y + CARD_HEIGHT / 2
-  const toX = toPosition.x
-  const toY = toPosition.y + CARD_HEIGHT / 2
-  const bend = Math.min(110, Math.max(36, Math.abs(toX - fromX) * .2))
-  return `M ${fromX} ${fromY} C ${fromX + bend} ${fromY}, ${toX - bend} ${toY}, ${toX} ${toY}`
+  const fromX = fromPosition.x + CARD_WIDTH / 2
+  const fromY = fromPosition.y + CARD_HEIGHT
+  const toX = toPosition.x + CARD_WIDTH / 2
+  const toY = toPosition.y
+  const bend = Math.min(110, Math.max(36, Math.abs(toY - fromY) * .2))
+  return `M ${fromX} ${fromY} C ${fromX} ${fromY + bend}, ${toX} ${toY - bend}, ${toX} ${toY}`
 }
 
 function connectorPathFromElements(fromCard, toCard) {
-  const fromX = Number.parseFloat(fromCard.style.left) + CARD_WIDTH
-  const fromY = Number.parseFloat(fromCard.style.top) + CARD_HEIGHT / 2
-  const toX = Number.parseFloat(toCard.style.left)
-  const toY = Number.parseFloat(toCard.style.top) + CARD_HEIGHT / 2
+  const fromX = Number.parseFloat(fromCard.style.left) + CARD_WIDTH / 2
+  const fromY = Number.parseFloat(fromCard.style.top) + CARD_HEIGHT
+  const toX = Number.parseFloat(toCard.style.left) + CARD_WIDTH / 2
+  const toY = Number.parseFloat(toCard.style.top)
   if (![fromX, fromY, toX, toY].every(Number.isFinite)) return null
-  const bend = Math.min(110, Math.max(36, Math.abs(toX - fromX) * .2))
-  return `M ${fromX} ${fromY} C ${fromX + bend} ${fromY}, ${toX - bend} ${toY}, ${toX} ${toY}`
+  const bend = Math.min(110, Math.max(36, Math.abs(toY - fromY) * .2))
+  return `M ${fromX} ${fromY} C ${fromX} ${fromY + bend}, ${toX} ${toY - bend}, ${toX} ${toY}`
 }
 
 function selectorValue(value) {
@@ -959,7 +960,7 @@ function placeConversationCards(cards) {
       const collisions = occupied.query({ left: candidate.x, right: candidate.x + CARD_WIDTH, top: candidate.y, bottom: candidate.y + CARD_HEIGHT })
         .filter(other => overlapsCard(candidate, other.position))
       if (collisions.length === 0) break
-      candidate.y = Math.max(...collisions.map(other => other.position.y + CARD_HEIGHT + CARD_GAP_Y))
+      candidate.x = Math.max(...collisions.map(other => other.position.x + CARD_WIDTH + CARD_GAP_X_V))
     }
     card.position = candidate
     occupied.set(card)
@@ -1003,8 +1004,8 @@ function layoutConversationGraph(cards, threads) {
     let parentPosition = current === undefined ? undefined : positioned.get(current.id)
     while (chain.length > 0) {
       const next = chain.pop()
-      const position = { x: parentPosition === undefined ? 86 : parentPosition.x + 365,
-        y: 82 + (laneByThread.get(next.dshThreadId) ?? 0) * (CARD_HEIGHT + CARD_GAP_Y) }
+      const position = { x: 86 + (laneByThread.get(next.dshThreadId) ?? 0) * (CARD_WIDTH + CARD_GAP_X_V),
+        y: parentPosition === undefined ? 82 : parentPosition.y + CARD_HEIGHT + CARD_GAP_Y }
       positioned.set(next.id, position)
       parentPosition = position
     }
@@ -1048,7 +1049,7 @@ function conversationCards(threads) {
       const id = `${thread.id}:turn:${question.sourceSeq ?? messageIndex}`
       const previous = turns.at(-1)
       const positionKey = `${thread.id}:turn-index:${turnIndex}`
-      const naturalPosition = previous === undefined ? { x: 86, y: 82 } : { x: previous.naturalPosition.x + 365, y: previous.naturalPosition.y }
+      const naturalPosition = previous === undefined ? { x: 86, y: 82 } : { x: previous.naturalPosition.x, y: previous.naturalPosition.y + CARD_HEIGHT + CARD_GAP_Y }
       const savedPosition = state.cardPositions?.get(id) ?? state.cardPositions?.get(positionKey)
       const positionLocked = savedPosition !== undefined
       const position = positionLocked ? savedPosition : naturalPosition
@@ -1946,7 +1947,7 @@ function draftPlacement(cards) {
     ? cards.filter(card => card.dshThreadId === draft.parentId).at(-1)
     : cards.find(card => card.id === draft.anchorId)
   if (parent === undefined) return null
-  return { parent, position: firstAvailableCardPosition({ x: parent.position.x + 365, y: parent.position.y }, cards.map(card => card.position)) }
+  return { parent, position: firstAvailableCardPosition({ x: parent.position.x + CARD_WIDTH + CARD_GAP_X_V, y: parent.position.y + CARD_HEIGHT + CARD_GAP_Y }, cards.map(card => card.position)) }
 }
 
 function draftCard(cards) {
